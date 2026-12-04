@@ -167,7 +167,7 @@ in
     npmFlags = [ "--omit=optional" ];
 
     # To update: run `prefetch-npm-deps package-lock.json` in the dev shell.
-    npmDepsHash = "sha256-h+lpemd0WlJDrXsQ2499M9ujGgCz653SuA9Co9pLAsA=";
+    npmDepsHash = "sha256-Y5vkYhjOO8XofDhHWxmACvAHlCfQ9YWMJ0jTnpSJpWQ=";
 
     installPhase = ''
       mkdir -p $out
