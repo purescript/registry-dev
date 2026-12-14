@@ -4,7 +4,7 @@
   "private": true,
   "license": "BSD-3-Clause",
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1152.0",
+    "@aws-sdk/client-s3": "^3.1161.0",
     "@octokit/plugin-retry": "^8.1.1",
     "@octokit/plugin-throttling": "^11.0.5",
     "@octokit/rest": "^22.0.1",
@@ -15,7 +15,7 @@
     "jsonrepair": "^3.15.0",
     "registry-lib": "file:../lib",
     "semver": "^7.8.5",
-    "tar": "^7.5.22",
+    "tar": "^8.1.0",
     "tmp": "^0.2.7",
     "yaml": "^2.9.1"
   }
