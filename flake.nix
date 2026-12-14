@@ -265,7 +265,7 @@
       }
     )
     // {
-      colmena = {
+      colmenaHive = nixpkgs.legacyPackages.x86_64-linux.colmena.makeHive {
         meta = {
           nixpkgs = import nixpkgs {
             system = "x86_64-linux";
