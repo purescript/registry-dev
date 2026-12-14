@@ -60,3 +60,15 @@ jobs:
         with:
           use-flakehub: false
       - run: nix build --print-build-logs ".#${{ matrix.output }}"
+
+  colmena-eval:
+    name: check colmena-eval [x86_64-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: DeterminateSystems/magic-nix-cache-action@v14
+        with:
+          use-flakehub: false
+      - run: |
+          nix develop --command colmena eval -E '{ nodes, ... }: nodes.registry.config.system.build.toplevel.drvPath'
