@@ -1,6 +1,8 @@
 module Registry.App.Server.MatrixBuilder
   ( BuildPlanEntry
   , MatrixSnapshot
+  , SnapshotError(..)
+  , printSnapshotError
   , MatrixSolverResult
   , checkIfNewCompiler
   , installBuildPlan
@@ -39,7 +41,7 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead, RegistryWrite)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Effect.Storage (Storage)
+import Registry.App.Effect.Storage (Download)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
 import Registry.App.Iris.Temp as Temp
@@ -53,7 +55,7 @@ import Registry.Sha256 (Sha256)
 import Registry.Solver as Solver
 import Registry.Version as Version
 
-runMatrixJob :: forall s. Has (RegistryRead & RegistryWrite & Storage & Log) s => MatrixJobData -> Eff s String (Map PackageName Range)
+runMatrixJob :: forall s. Has (RegistryRead & RegistryWrite & Download & Log) s => MatrixJobData -> Eff s String (Map PackageName Range)
 runMatrixJob { compilerVersion, packageName, packageVersion, payload: buildPlan } = do
   -- Read metadata to get integrity info for each package in the build plan
   buildPlanWithIntegrity <- resolutionsToBuildPlan
@@ -112,21 +114,31 @@ type MatrixSnapshot =
   , compilers :: NonEmptyArray Version
   }
 
--- The two reads pull different Git checkouts. Join all three inputs before
--- building the index, and cancel the other reads if one fails.
-readMatrixSnapshot :: forall s. Has RegistryRead s => Eff s String MatrixSnapshot
-readMatrixSnapshot = Parallel.sequential ado
-  metadata <- Parallel.parallel Registry.readAllMetadata
-  manifestIndex <- Parallel.parallel Registry.readAllManifests
-  compilers <- Parallel.parallel PursVersions.pursVersions
-  in { compilerIndex: Solver.buildCompilerIndex compilers manifestIndex metadata, manifestIndex, metadata, compilers }
+data SnapshotError = SnapshotReadFailed String | MissingMetadata PackageName
+
+printSnapshotError :: SnapshotError -> String
+printSnapshotError = case _ of
+  SnapshotReadFailed message -> message
+  MissingMetadata name -> "Manifest index contains " <> PackageName.print name <> " without package metadata."
+
+-- Pull the two checkouts concurrently, then check the solver's precondition.
+readMatrixSnapshot :: forall s. Has RegistryRead s => Eff s SnapshotError MatrixSnapshot
+readMatrixSnapshot = do
+  { metadata, manifestIndex, compilers } <- Eff.mapError SnapshotReadFailed $ Parallel.sequential ado
+    metadata <- Parallel.parallel Registry.readAllMetadata
+    manifestIndex <- Parallel.parallel Registry.readAllManifests
+    compilers <- Parallel.parallel PursVersions.pursVersions
+    in { metadata, manifestIndex, compilers }
+  forWithIndex_ (ManifestIndex.toMap manifestIndex) \name _ ->
+    unless (Map.member name metadata) $ Eff.fail (MissingMetadata name)
+  pure { compilerIndex: Solver.buildCompilerIndex compilers manifestIndex metadata, manifestIndex, metadata, compilers }
 
 -- | A build plan entry with integrity information for verification.
 type BuildPlanEntry = { version :: Version, hash :: Sha256, bytes :: Number }
 
 -- | Install all dependencies indicated by the build plan to the specified
 -- | directory. Packages will be installed at 'dir/package-name-x.y.z'.
-installBuildPlan :: forall s. Has (Storage & Log) s => Map PackageName BuildPlanEntry -> FilePath -> Eff s String Unit
+installBuildPlan :: forall s. Has (Download & Log) s => Map PackageName BuildPlanEntry -> FilePath -> Eff s String Unit
 installBuildPlan resolutions dependenciesDir = do
   Iris.fromAff $ FS.Extra.ensureDirectory dependenciesDir
   pending <- Eff.liftEffect $ Ref.new (Map.toUnfoldable resolutions)

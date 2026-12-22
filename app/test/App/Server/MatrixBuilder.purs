@@ -19,7 +19,7 @@ import Registry.API.V1 (Job(..), SortOrder(..))
 import Registry.API.V1 as V1
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Registry (RegistryRead(..))
-import Registry.App.Effect.Storage (Storage(..))
+import Registry.App.Effect.Storage (Download(..))
 import Registry.App.Iris.Aff as Iris
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.MatrixBuilder as MatrixBuilder
@@ -28,7 +28,7 @@ import Registry.Foreign.Tmp as Tmp
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Solver as Solver
-import Registry.Test.Assert.Eff (emptyRegistryRead, emptyStorage, runBaseEffects, runRegistryMock)
+import Registry.Test.Assert.Eff (emptyRegistryRead, runBaseEffects, runRegistryMock)
 import Registry.Test.Fixtures as Fixtures
 import Registry.Test.Utils as Utils
 import Test.Registry.App.SQLite (withDatabaseAff)
@@ -49,8 +49,7 @@ spec = do
       plan = Map.fromFoldable $ packages <#> \(Tuple name version) ->
         Tuple (Utils.unsafePackageName name) { version: Utils.unsafeVersion version, hash: Fixtures.defaultHash, bytes: 1.0 }
       install download dir = do
-        let Storage ops = emptyStorage
-        Eff.provide (Storage ops { download = download } & (mempty :: Log)) $ MatrixBuilder.installBuildPlan plan dir
+        Eff.provide (Download download & (mempty :: Log)) $ MatrixBuilder.installBuildPlan plan dir
 
     Spec.it "unpacks the whole plan and removes every archive before returning" $ Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do
       let
@@ -99,9 +98,22 @@ spec = do
               Time.sleep 60_000 $> Map.empty
           , readAllManifests = Deferred.await started *> Eff.fail "invalid index"
           }
-      Eff.provide (Environment.singleton reader) (void MatrixBuilder.readMatrixSnapshot)
+      Eff.provide (Environment.singleton reader) (Eff.mapError MatrixBuilder.printSnapshotError $ void MatrixBuilder.readMatrixSnapshot)
     result `Assert.shouldEqual` Left "invalid index"
     liftEffect (Ref.read released) >>= Assert.shouldEqual true
+
+  Spec.it "rejects an inconsistent snapshot through the typed failure channel" do
+    let
+      { index, metadata } = setup [ "0.15.10" ]
+      RegistryRead reads = emptyRegistryRead
+      reader = RegistryRead reads
+        { readAllMetadata = pure (Map.delete preludeName metadata)
+        , readAllManifests = pure index
+        }
+    result <- Iris.toAff $ Eff.provide (Environment.singleton reader) MatrixBuilder.readMatrixSnapshot
+    case result of
+      Left (MatrixBuilder.MissingMetadata name) -> PackageName.print name `Assert.shouldEqual` "prelude"
+      _ -> Assert.fail "Expected MissingMetadata for prelude"
 
   Spec.describe "solveDependantsForCompiler" do
     Spec.it "cascades to dependant for a new compiler" do

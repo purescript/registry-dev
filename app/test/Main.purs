@@ -25,6 +25,7 @@ import Test.Registry.App.Manifest.SpagoYaml as Test.Manifest.SpagoYaml
 import Test.Registry.App.SQLite as Test.SQLite
 import Test.Registry.App.Server.JobExecutor as Test.Server.JobExecutor
 import Test.Registry.App.Server.MatrixBuilder as Test.Server.MatrixBuilder
+import Test.Registry.App.Server.Router as Test.Server.Router
 import Test.Spec as Spec
 import Test.Spec.Reporter.Console (consoleReporter)
 import Test.Spec.Runner.Node (runSpecAndExitProcess')
@@ -69,6 +70,7 @@ main = runSpecAndExitProcess' config [ consoleReporter ] do
   Spec.describe "Registry.App.Server" do
     Spec.describe "JobExecutor" Test.Server.JobExecutor.spec
     Spec.describe "MatrixBuilder" Test.Server.MatrixBuilder.spec
+    Spec.describe "Router" Test.Server.Router.spec
 
   Spec.describe "Registry.App.SQLite" Test.SQLite.spec
   where

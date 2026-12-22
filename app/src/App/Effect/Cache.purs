@@ -54,18 +54,18 @@ newtype Cache key value = Cache (Handler key value)
 type role Cache nominal nominal
 
 type Handler key value =
-  { get :: forall s e. Has Log s => key -> Eff s e (Maybe value)
-  , put :: forall s e. Has Log s => key -> value -> Eff s e Unit
-  , delete :: forall s e. Has Log s => key -> Eff s e Unit
+  { get :: forall s e. key -> Eff s e (Maybe value)
+  , put :: forall s e. key -> value -> Eff s e Unit
+  , delete :: forall s e. key -> Eff s e Unit
   }
 
 make :: forall k a. CacheKey k a => Handler k a -> Cache k a
 make = Cache
 
 class Store store key value | store key -> value where
-  get :: forall s e. Has Log s => store -> key -> Eff s e (Maybe value)
-  put :: forall s e. Has Log s => store -> key -> value -> Eff s e Unit
-  delete :: forall s e. Has Log s => store -> key -> Eff s e Unit
+  get :: forall s e. store -> key -> Eff s e (Maybe value)
+  put :: forall s e. store -> key -> value -> Eff s e Unit
+  delete :: forall s e. store -> key -> Eff s e Unit
 
 instance Store (Cache k a) k a where
   get (Cache handler) = handler.get
@@ -129,24 +129,26 @@ json codec =
 buffer :: FsEncoding Buffer
 buffer = { read: map Right <<< FS.Aff.readFile, write: FS.Aff.writeFile }
 
-fs :: forall key value. FsEncodable key value => FilePath -> Cache key value
-fs dir = Cache
-  { get: \key -> do
-      path <- cachePath dir (keyId key)
-      Iris.fromAff (Aff.attempt (format.read path)) >>= case _ of
-        Left _ -> pure Nothing
-        Right (Right value) -> pure (Just value)
-        Right (Left err) -> do
-          Log.error $ "Could not decode cache entry at " <> path <> ": " <> CJ.DecodeError.print err
-          deletePath path
-          pure Nothing
-  , put: \key value -> do
-      path <- cachePath dir (keyId key)
-      Iris.fromAff (Aff.attempt (format.write path value)) >>= case _ of
-        Left err -> Log.warn $ "Failed to write cache entry at " <> path <> ": " <> Aff.message err
-        Right _ -> pure unit
-  , delete: \key -> cachePath dir (keyId key) >>= deletePath
-  }
+fs :: forall @key value s e. Has Log s => FsEncodable key value => FilePath -> Eff s e (Cache key value)
+fs dir = do
+  services <- Eff.capture @Log
+  pure $ Cache
+    { get: \key -> Eff.provide services do
+        path <- cachePath dir (keyId key)
+        Iris.fromAff (Aff.attempt (format.read path)) >>= case _ of
+          Left _ -> pure Nothing
+          Right (Right value) -> pure (Just value)
+          Right (Left err) -> do
+            Log.error $ "Could not decode cache entry at " <> path <> ": " <> CJ.DecodeError.print err
+            deletePath path
+            pure Nothing
+    , put: \key value -> Eff.provide services do
+        path <- cachePath dir (keyId key)
+        Iris.fromAff (Aff.attempt (format.write path value)) >>= case _ of
+          Left err -> Log.warn $ "Failed to write cache entry at " <> path <> ": " <> Aff.message err
+          Right _ -> pure unit
+    , delete: \key -> Eff.provide services $ cachePath dir (keyId key) >>= deletePath
+    }
   where
   format = encoding (Proxy :: Proxy key)
 

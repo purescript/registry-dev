@@ -106,21 +106,22 @@ type GitHubEnv =
   }
 
 live :: forall s e. Has Log s => GitHubEnv -> Eff s e GitHub
-live env = do
+live env@{ ref: CacheRef memory } = do
+  cache <- Cache.layered memory <$> Cache.fs env.cache
   services <- Eff.capture @Log
   pure $ GitHub
     { listTags: \address -> Eff.provide services do
         Log.debug $ "Listing tags for " <> address.owner <> "/" <> address.repo
-        cached env (list env) (Octokit.listTagsRequest address)
+        cached cache env.githubApiUrl (list env) (Octokit.listTagsRequest address)
     , listCommitsSince: \address since -> Eff.provide services do
         Log.debug $ "Listing commits since " <> Internal.Codec.formatIso8601 since <> " for " <> address.owner <> "/" <> address.repo
-        map _.sha <$> cached env (list env) (Octokit.listCommitsSinceRequest { address, since })
+        map _.sha <$> cached cache env.githubApiUrl (list env) (Octokit.listCommitsSinceRequest { address, since })
     , listTeamMembers: \team -> Eff.provide services do
         Log.debug $ "Listing members of team " <> team.org <> "/" <> team.team
         map _.login <$> list env (Octokit.listTeamMembersRequest team)
     , getContent: \address (RawVersion ref) path -> Eff.provide services do
         Log.debug $ "Fetching content from " <> address.owner <> "/" <> address.repo <> " at ref " <> ref <> " at path " <> path
-        result <- cached env (get env) (Octokit.getContentRequest { address, ref, path })
+        result <- cached cache env.githubApiUrl (get env) (Octokit.getContentRequest { address, ref, path })
         case Octokit.decodeBase64Content result of
           Left base64Error -> do
             Log.debug $ "Failed to decode base64-encoded file: " <> base64Error
@@ -128,19 +129,18 @@ live env = do
           Right decoded -> pure decoded
     , getRefCommit: \address (RawVersion ref) -> Eff.provide services do
         Log.debug $ "Fetching commit associated with ref " <> ref <> " on repository " <> address.owner <> "/" <> address.repo
-        cached env (get env) (Octokit.getRefCommitRequest { address, ref })
+        cached cache env.githubApiUrl (get env) (Octokit.getRefCommitRequest { address, ref })
     , getCommitDate: \address commitSha -> Eff.provide services do
         Log.debug $ "Fetching commit date associated with commit sha " <> commitSha <> " on repository " <> address.owner <> "/" <> address.repo
-        cached env (get env) (Octokit.getCommitDateRequest { address, commitSha })
+        cached cache env.githubApiUrl (get env) (Octokit.getCommitDateRequest { address, commitSha })
     }
 
 -- Only successful reads are reusable. Team membership authorizes writes and
 -- always goes directly to GitHub.
-cached :: forall s a. Has Log s => GitHubEnv -> (Request a -> Eff s GitHubError a) -> Request a -> Eff s GitHubError a
-cached { ref: CacheRef memory, cache: dir, githubApiUrl } fetch req = do
+cached :: forall s a. Cache RequestKey RequestResult -> URL -> (Request a -> Eff s GitHubError a) -> Request a -> Eff s GitHubError a
+cached cache githubApiUrl fetch req = do
   now <- Eff.liftEffect nowUTC
   let
-    cache = Cache.layered memory (Cache.fs dir)
     key = RequestKey githubApiUrl req.route
     refresh = do
       value <- fetch req

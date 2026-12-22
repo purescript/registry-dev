@@ -2,11 +2,12 @@ module Registry.App.Server.Router where
 
 import Registry.App.Prelude hiding ((/))
 
+import Codec.JSON.DecodeError as JSON.DecodeError
 import Data.Codec.JSON as CJ
 import Data.Date as Date
 import Data.DateTime (DateTime(..))
 import Data.Enum as Enum
-import Effect.Class.Console as Console
+import Effect.Exception as Exception
 import HTTPurple (Method(..), Request, Response)
 import HTTPurple as HTTPurple
 import HTTPurple.Body as Body
@@ -15,6 +16,7 @@ import Iris.Effect (type (&))
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import Iris.Effect.Environment ((&))
+import Iris.Effect.Fiber (Exit(..))
 import Partial.Unsafe (unsafePartial)
 import Registry.API.V1 (Route(..), SortOrder(..))
 import Registry.API.V1 as V1
@@ -54,11 +56,10 @@ runRouter env = do
   runServer :: Request Route -> Aff Response
   runServer request = do
     logger <- liftEffect $ Server.logger env Nothing
-    result <- Iris.toAff $ Eff.provide (Db.live env.db & logger) (router (API.getPacchettiBotti env.vars.publicKey) request)
+    result <- Iris.toAff $ Eff.provide (Db.live env.db & logger) $
+      runHandler (router (API.getPacchettiBotti env.vars.publicKey) request)
     case result of
-      Left error -> do
-        Console.log $ "Bad request: " <> error
-        HTTPurple.badRequest error
+      Left { status, body } -> HTTPurple.response status body
       Right response -> pure response
 
 -- | CORS middleware that wraps the router.
@@ -82,7 +83,30 @@ corsMiddleware next request = case request.method of
       <> HTTPurple.header "Access-Control-Allow-Headers" "Content-Type"
       <> HTTPurple.header "Access-Control-Max-Age" "86400"
 
-type Handler a = Eff (Db & Log) String a
+data RequestError
+  = InvalidBody CJ.DecodeError
+  | BadRequest String
+  | NotFound
+  | InternalError String
+
+type Handler a = Eff (Db & Log) RequestError a
+
+-- Observe defects before crossing into Aff, where cancellation is also an exception.
+runHandler :: Handler Response -> Eff (Db & Log) { status :: Int, body :: String } Response
+runHandler handler = Eff.supervise do
+  worker <- Eff.fork handler
+  Eff.await worker >>= case _ of
+    Succeeded response -> pure response
+    Failed (InvalidBody error) -> Eff.fail { status: Status.badRequest, body: JSON.DecodeError.print error }
+    Failed (BadRequest body) -> Eff.fail { status: Status.badRequest, body }
+    Failed NotFound -> Eff.fail { status: Status.notFound, body: "" }
+    Failed (InternalError message) -> internalError message
+    Died error -> internalError (Exception.message error)
+    Cancelled -> Eff.fromExit Cancelled
+  where
+  internalError message = do
+    Log.error $ "Request failed: " <> message
+    Eff.fail { status: Status.internalServerError, body: "Internal server error" }
 
 jsonOk :: forall a. CJ.Codec a -> a -> Handler Response
 jsonOk codec datum = Iris.fromAff $ HTTPurple.ok' HTTPurple.jsonHeaders $ stringifyJson codec datum
@@ -112,7 +136,7 @@ router pacchettiBotti { route, method, body } = case route, method of
       Operation.Unpublish payload -> do
         Log.info $ "Received Unpublish request: " <> printJson Operation.unpublishCodec payload
 
-        Db.selectUnpublishJob payload.name payload.version >>= case _ of
+        Eff.mapError InternalError (Db.selectUnpublishJob payload.name payload.version) >>= case _ of
           Just job -> do
             Log.warn $ "Duplicate unpublish job insertion, returning existing one: " <> unwrap job.jobId
             jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
@@ -124,7 +148,7 @@ router pacchettiBotti { route, method, body } = case route, method of
               }
             jsonCreated V1.jobCreatedResponseCodec { jobId }
       _ ->
-        Iris.fromAff $ HTTPurple.badRequest "Expected unpublish operation."
+        Eff.fail $ BadRequest "Expected unpublish operation."
 
   Transfer, Post -> do
     auth <- decode Operation.authenticatedCodec
@@ -132,7 +156,7 @@ router pacchettiBotti { route, method, body } = case route, method of
       Operation.Transfer payload -> do
         Log.info $ "Received Transfer request: " <> printJson Operation.transferCodec payload
 
-        Db.selectTransferJob payload.name >>= case _ of
+        Eff.mapError InternalError (Db.selectTransferJob payload.name) >>= case _ of
           Just job -> do
             Log.warn $ "Duplicate transfer job insertion, returning existing one: " <> unwrap job.jobId
             jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
@@ -144,7 +168,7 @@ router pacchettiBotti { route, method, body } = case route, method of
               }
             jsonCreated V1.jobCreatedResponseCodec { jobId }
       _ ->
-        Iris.fromAff $ HTTPurple.badRequest "Expected transfer operation."
+        Eff.fail $ BadRequest "Expected transfer operation."
 
   Jobs { since: since', until: until', order: order', include_completed }, Get -> do
     now <- Eff.liftEffect nowUTC
@@ -159,13 +183,9 @@ router pacchettiBotti { route, method, body } = case route, method of
     let since = fromMaybe registryLaunch since'
     let until = fromMaybe now until'
     let order = fromMaybe ASC order'
-    Eff.attempt (Db.selectJob { jobId, level: maybeLogLevel, since, until, order }) >>= case _ of
-      Left err -> do
-        Log.error $ "Error while fetching job: " <> err
-        Iris.fromAff $ HTTPurple.internalServerError $ "Error while fetching job: " <> err
-      Right Nothing -> do
-        Iris.fromAff $ HTTPurple.notFound
-      Right (Just job) -> jsonOk V1.jobCodec job
+    Eff.mapError InternalError (Db.selectJob { jobId, level: maybeLogLevel, since, until, order }) >>= case _ of
+      Nothing -> Eff.fail NotFound
+      Just job -> jsonOk V1.jobCodec job
 
   PackageSets, Post -> do
     request <- decode Operation.packageSetUpdateRequestCodec
@@ -179,32 +199,23 @@ router pacchettiBotti { route, method, body } = case route, method of
       requiresAuth = didChangeCompiler || didRemovePackages
 
     -- If restricted operation, verify pacchettibotti signature
-    authResult <-
-      if requiresAuth then do
-        Iris.fromAff $ Auth.verifyPackageSetPayload pacchettiBotti request
-      else
-        pure (Right unit)
+    when requiresAuth do
+      authResult <- Iris.fromAff $ Auth.verifyPackageSetPayload pacchettiBotti request
+      either (Eff.fail <<< BadRequest) pure authResult
+      Log.info "Package set authentication successful."
 
-    case authResult of
-      Left err -> do
-        Log.error $ "Package set authentication failed: " <> err
-        Iris.fromAff $ HTTPurple.badRequest err
-      Right _ -> do
-        when requiresAuth do
-          Log.info "Package set authentication successful."
-
-        -- Check for duplicate pending job with the same payload
-        Db.selectPackageSetJobByPayload request.payload >>= case _ of
-          Just job -> do
-            Log.warn $ "Duplicate package set job insertion, returning existing one: " <> unwrap job.jobId
-            jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
-          Nothing -> do
-            jobId <- Db.insertPackageSetJob
-              { payload: request.payload
-              , rawPayload: request.rawPayload
-              , signature: request.signature
-              }
-            jsonCreated V1.jobCreatedResponseCodec { jobId }
+    -- Check for duplicate pending job with the same payload
+    Eff.mapError InternalError (Db.selectPackageSetJobByPayload request.payload) >>= case _ of
+      Just job -> do
+        Log.warn $ "Duplicate package set job insertion, returning existing one: " <> unwrap job.jobId
+        jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
+      Nothing -> do
+        jobId <- Db.insertPackageSetJob
+          { payload: request.payload
+          , rawPayload: request.rawPayload
+          , signature: request.signature
+          }
+        jsonCreated V1.jobCreatedResponseCodec { jobId }
 
   Status, Get ->
     Iris.fromAff $ HTTPurple.emptyResponse Status.ok
@@ -213,9 +224,9 @@ router pacchettiBotti { route, method, body } = case route, method of
     Iris.fromAff $ HTTPurple.emptyResponse Status.ok
 
   _, _ ->
-    Iris.fromAff $ HTTPurple.notFound
+    Eff.fail NotFound
   where
   decode :: forall a. CJ.Codec a -> Handler a
   decode codec = do
     text <- Iris.fromAff (Body.toString body)
-    either (const (Eff.fail "")) pure (parseJson codec text)
+    either (Eff.fail <<< InvalidBody) pure (parseJson codec text)

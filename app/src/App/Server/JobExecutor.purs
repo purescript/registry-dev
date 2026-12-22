@@ -164,7 +164,7 @@ executeJob dhallTypes owner = case _ of
     -- packages trigger jobs for their dependents so it cascades through the registry)
     dependencies <- MatrixBuilder.runMatrixJob details
 
-    snapshot <- MatrixBuilder.readMatrixSnapshot
+    snapshot <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
     let solverData = { compiler: details.compilerVersion, name: packageName, version: packageVersion, dependencies, snapshot }
     void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
     pure Nothing
@@ -178,7 +178,7 @@ executePublishJob dhallTypes jobId payload@{ name } = do
   let publish = if reset then API.resumePublish else API.publish
   result <- publish dhallTypes payload
   for_ result.matrix \{ compiler, dependencies, version } -> do
-    snapshot <- MatrixBuilder.readMatrixSnapshot
+    snapshot <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
     let solverData = { compiler, name, version, dependencies, snapshot }
     void $ MatrixBuilder.solveForAllCompilers solverData enqueueMatrixJob
     void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob

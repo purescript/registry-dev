@@ -37,6 +37,7 @@ import Registry.App.Effect.Pursuit (Pursuit(..))
 import Registry.App.Effect.Registry (RegistryRead(..), RegistryWrite(..))
 import Registry.App.Effect.Source (FetchError(..), Source(..))
 import Registry.App.Effect.Storage (Storage(..))
+import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.ManifestIndex as ManifestIndex
@@ -92,14 +93,19 @@ runPublishMock env action = do
   logs <- liftEffect $ Ref.new []
   let
     logger = Log \_ msg -> Eff.liftEffect $ Ref.modify_ (_ <> [ Dodo.print Dodo.plainText Dodo.twoSpaces msg ]) logs
+    bucket = storage env.storageDir env.failurePlan
+  compiler <- runWith (Environment.singleton logger) $ API.CompilerCache <$> Cache.fs env.workdir
+  graph <- runWith (Environment.singleton logger) $ API.PursGraphCache <$> Cache.fs env.workdir
+  let
     services = logger
       & registryRead env.metadata env.index
       & registryWrite env.metadata env.index env.failurePlan
-      & storage env.storageDir env.failurePlan
+      & bucket
+      & Storage.downloads bucket
       & source env.githubDir
       & pursuit env.metadata
-      & API.CompilerCache (Cache.fs env.workdir)
-      & API.PursGraphCache (Cache.fs env.workdir)
+      & compiler
+      & graph
   Aff.catchError (runWith services action) \err -> do
     recorded <- liftEffect $ Ref.read logs
     Console.error $ String.joinWith "\n" recorded

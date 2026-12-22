@@ -29,7 +29,7 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Effect.Storage (Storage)
+import Registry.App.Effect.Storage (Download)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
@@ -69,15 +69,15 @@ upgradeSequential oldSet compiler changes = do
     Left _ -> Eff.call \(PackageSets ops) -> ops.upgradeSequential oldSet compiler changes
     Right result -> pure $ Just { failed: Map.empty, succeeded: changes, result }
 
-live :: forall s e. Has (RegistryRead & Storage & Log) s => FilePath -> Eff s e PackageSets
+live :: forall s e. Has (RegistryRead & Download & Log) s => FilePath -> Eff s e PackageSets
 live workdir = do
-  services <- Eff.capture @(RegistryRead & Storage & Log)
+  services <- Eff.capture @(RegistryRead & Download & Log)
   pure $ PackageSets
     { upgradeAtomic: \oldSet compiler changes -> Eff.provide services $ atomic oldSet compiler changes
     , upgradeSequential: \oldSet compiler changes -> Eff.provide services $ sequential oldSet compiler changes
     }
   where
-  atomic :: PackageSet -> Version -> ChangeSet -> Eff (RegistryRead & Storage & Log) String (Either String PackageSet)
+  atomic :: PackageSet -> Version -> ChangeSet -> Eff (RegistryRead & Download & Log) String (Either String PackageSet)
   atomic oldSet@(PackageSet { packages }) compiler changes = do
     Log.info $ "Performing atomic upgrade of package set " <> Version.print (un PackageSet oldSet).version
 
@@ -130,7 +130,7 @@ live workdir = do
         validatePackageSet newSet
         pure (Right newSet)
 
-  sequential :: PackageSet -> Version -> ChangeSet -> Eff (RegistryRead & Storage & Log) String (Maybe SequentialUpgradeResult)
+  sequential :: PackageSet -> Version -> ChangeSet -> Eff (RegistryRead & Download & Log) String (Maybe SequentialUpgradeResult)
   sequential oldSet@(PackageSet { packages }) compiler changes = do
     Log.info $ "Performing sequential upgrade of package set " <> Version.print (un PackageSet oldSet).version
     index <- Registry.readAllManifests
@@ -210,7 +210,7 @@ live workdir = do
   -- the reference to the installation directory. Installed packages have the
   -- form: "package-name-major.minor.patch" and are stored in the "packages"
   -- directory.
-  installPackages :: Map PackageName Version -> Eff (RegistryRead & Storage & Log) String Unit
+  installPackages :: Map PackageName Version -> Eff (RegistryRead & Download & Log) String Unit
   installPackages packages = do
     Log.debug "Installing package set packages..."
     Iris.fromAff $ FS.Extra.ensureDirectory packagesWorkDir
@@ -218,7 +218,7 @@ live workdir = do
 
   -- Install a package into the packages directory, skipping installation if a
   -- previous installation already exists.
-  installPackage :: PackageName -> Version -> Eff (RegistryRead & Storage & Log) String Unit
+  installPackage :: PackageName -> Version -> Eff (RegistryRead & Download & Log) String Unit
   installPackage name version = do
     let formattedName = formatPackageVersion name version
     let extractedName = PackageName.print name <> "-" <> Version.print version
@@ -271,7 +271,7 @@ live workdir = do
         compile
       _ -> pure result
 
-  attemptChanges :: Version -> PackageSet -> ChangeSet -> Eff (RegistryRead & Storage & Log) String (Either CompilerFailure PackageSet)
+  attemptChanges :: Version -> PackageSet -> ChangeSet -> Eff (RegistryRead & Download & Log) String (Either CompilerFailure PackageSet)
   attemptChanges compiler (PackageSet set) changes = do
     Log.debug "Attempting batch of changes..."
     Iris.fromAff $ FS.Extra.copy { from: outputWorkDir, to: backupWorkDir, preserveTimestamps: true }
@@ -308,7 +308,7 @@ live workdir = do
   -- operation will be rolled back if the addition fails.
   --
   -- NOTE: You must have previously built a package set.
-  attemptPackage :: Version -> PackageSet -> PackageName -> Change -> Eff (RegistryRead & Storage & Log) String (Either CompilerFailure PackageSet)
+  attemptPackage :: Version -> PackageSet -> PackageName -> Change -> Eff (RegistryRead & Download & Log) String (Either CompilerFailure PackageSet)
   attemptPackage compiler (PackageSet set) package change = do
     Iris.fromAff $ FS.Extra.copy { from: outputWorkDir, to: backupWorkDir, preserveTimestamps: true }
     let maybeOldVersion = Map.lookup package set.packages

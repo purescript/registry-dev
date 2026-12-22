@@ -133,12 +133,13 @@ services env jobId = do
   Assembly.do
     Assembly.service (Eff.liftEffect (logger env jobId))
     Assembly.provide (Db.live env.db)
-    Assembly.provide (CompilerCache (Cache.fs cache))
-    Assembly.provide (PursGraphCache (Cache.fs cache))
+    Assembly.service (CompilerCache <$> Cache.fs cache)
+    Assembly.service (PursGraphCache <$> Cache.fs cache)
     Assembly.service (GitHub.live { octokit: env.octokit, cache, ref: env.githubCacheRef, githubApiUrl })
     Assembly.service (Registry.liveRead registryEnv)
     Assembly.service (Registry.liveWrite registryEnv)
     Assembly.service Source.live
     Assembly.service (if env.vars.readOnly then pure Pursuit.readOnly else Pursuit.live env.vars.token pursuitApiUrl)
     Assembly.service (if env.vars.readOnly then Storage.readOnly { cache, s3ApiUrl } else Storage.live { s3, cache, s3ApiUrl, s3BucketUrl })
+    Assembly.service (Storage.downloads <$> Eff.service @Storage.Storage)
     Assembly.service (PackageSets.live scratchDir)

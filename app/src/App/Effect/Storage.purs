@@ -1,6 +1,8 @@
 -- | An effect for reading and writing to the registry storage backend.
 module Registry.App.Effect.Storage
-  ( IntegrityCheck
+  ( Download(..)
+  , IntegrityCheck
+  , downloads
   , Storage(..)
   , delete
   , download
@@ -52,10 +54,15 @@ newtype Storage = Storage
 upload :: forall s. Has Storage s => PackageName -> Version -> FilePath -> Eff s String Unit
 upload name version file = Eff.call \(Storage ops) -> ops.upload name version file
 
+newtype Download = Download (PackageName -> Version -> FilePath -> IntegrityCheck -> Eff None String Unit)
+
+downloads :: Storage -> Download
+downloads (Storage ops) = Download ops.download
+
 -- | Download a package tarball from the storage backend to the given path,
 -- | verifying its integrity against the expected hash and size.
-download :: forall s. Has Storage s => PackageName -> Version -> FilePath -> IntegrityCheck -> Eff s String Unit
-download name version file integrity = Eff.call \(Storage ops) -> ops.download name version file integrity
+download :: forall s. Has Download s => PackageName -> Version -> FilePath -> IntegrityCheck -> Eff s String Unit
+download name version file integrity = Eff.call \(Download run) -> run name version file integrity
 
 -- | Delete a package tarball from the storage backend.
 delete :: forall s. Has Storage s => PackageName -> Version -> Eff s String Unit
@@ -100,7 +107,7 @@ formatPackageUrl s3ApiUrl name version = s3ApiUrl <> "/" <> formatPackagePath na
 connectS3 :: forall s. Has Log s => S3.SpaceKey -> URL -> Eff s String S3.Space
 connectS3 key space = do
   let bucket = "purescript-registry"
-  Log.debug $ "Connecting to the bucket " <> bucket <> " at space " <> space <> " with public key " <> key.key
+  Log.debug $ "Connecting to the bucket " <> bucket <> " at space " <> space
   Eff.liftEffect (Exception.try (S3.connect key space bucket)) >>= case _ of
     Left err -> do
       Log.error $ "Failed to connect to S3 due to an exception: " <> Aff.message err
@@ -112,7 +119,7 @@ connectS3 key space = do
 -- | Handle package storage using a remote S3 bucket.
 live :: forall s e. Has Log s => { s3 :: S3.SpaceKey, cache :: FilePath, s3ApiUrl :: URL, s3BucketUrl :: URL } -> Eff s e Storage
 live { s3: key, cache: dir, s3ApiUrl, s3BucketUrl } = do
-  let cache = Cache.fs dir
+  cache <- Cache.fs dir
   services <- Eff.capture @Log
   pure $ Storage
     { query: \name -> Eff.provide services do
@@ -182,7 +189,7 @@ live { s3: key, cache: dir, s3ApiUrl, s3BucketUrl } = do
 -- | A storage effect that reads from the registry but does not write to it.
 readOnly :: forall s e. Has Log s => { cache :: FilePath, s3ApiUrl :: URL } -> Eff s e Storage
 readOnly { cache: dir, s3ApiUrl } = do
-  let cache = Cache.fs dir
+  cache <- Cache.fs dir
   services <- Eff.capture @Log
   pure $ Storage
     { query: \_ -> Eff.fail "Cannot query in read-only mode."

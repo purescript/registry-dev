@@ -14,6 +14,7 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.PackageSets (Change(..))
 import Registry.App.Effect.PackageSets as PackageSets
 import Registry.App.Effect.Registry (RegistryRead(..))
+import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Tmp as Tmp
@@ -41,7 +42,7 @@ spec = do
           let
             RegistryRead ops = Test.Eff.emptyRegistryRead
             registry = RegistryRead ops { readMetadata = \_ -> pure Nothing }
-            services = registry & Test.Eff.emptyStorage & (mempty :: Log)
+            services = registry & Storage.downloads Test.Eff.emptyStorage & (mempty :: Log)
           result <- Iris.toAff do
             packageSets <- Eff.provide services (PackageSets.live tmp)
             Eff.provide (Environment.singleton packageSets) $ PackageSets.upgradeAtomic (PackageSet oldSet) oldSet.compiler Map.empty

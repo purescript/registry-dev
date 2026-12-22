@@ -77,7 +77,7 @@ import Registry.App.Effect.Registry (RegistryRead, RegistryWrite)
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Effect.Source (Source)
 import Registry.App.Effect.Source as Source
-import Registry.App.Effect.Storage (Storage)
+import Registry.App.Effect.Storage (Download, Storage)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
 import Registry.App.Iris.Temp as Temp
@@ -326,7 +326,7 @@ authenticated pacchettiBotti auth = case auth.payload of
         Registry.writeMetadata payload.name updated
         Log.notice "Successfully transferred your package!"
 
-type PublishServices = Log & RegistryRead & RegistryWrite & Storage & Source & Pursuit & CompilerCache & PursGraphCache
+type PublishServices = Log & RegistryRead & RegistryWrite & Storage & Download & Source & Pursuit & CompilerCache & PursGraphCache
 
 type PublishedPackage =
   { compiler :: Version
@@ -734,7 +734,7 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
       }
     _, _ -> do
       Log.info "Verifying the package build plan..."
-      { compilerIndex } <- MatrixBuilder.readMatrixSnapshot
+      { compilerIndex } <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
       resolveCompilerAndDeps compilerIndex (Manifest receivedManifest) payload.compiler payload.resolutions
   Log.info $ "Using compiler " <> Version.print compiler
 
@@ -1104,12 +1104,12 @@ type FindAllCompilersResult =
 -- | resolutions from the given array of compilers.
 findAllCompilers
   :: forall s
-   . Has (RegistryRead & Storage & CompilerCache & Log) s
+   . Has (RegistryRead & Download & CompilerCache & Log) s
   => { source :: FilePath, manifest :: Manifest, compilers :: NonEmptyArray Version }
   -> Eff s String FindAllCompilersResult
 findAllCompilers { source, manifest, compilers } = do
   CompilerCache compilations <- Eff.service @CompilerCache
-  { compilerIndex } <- MatrixBuilder.readMatrixSnapshot
+  { compilerIndex } <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
   checkedCompilers <- for compilers \target -> do
     Log.debug $ "Trying compiler " <> Version.print target
     case Solver.solveWithCompiler (Range.exact target) compilerIndex (un Manifest manifest).dependencies of
