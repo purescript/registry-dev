@@ -1,12 +1,16 @@
--- | Each key type determines one value type. Consumers define their own keys;
--- | only caches backed by files need a serialization format.
+-- | Consumers define either a key type for a collection of like values or a
+-- | row of named entries of different types. Only files need a codec.
 module Registry.App.Effect.Cache
   ( Cache
   , Handler
   , make
+  , class Store
   , get
   , put
   , delete
+  , Family
+  , family
+  , alter
   , class CacheKey
   , keyId
   , class FsEncodable
@@ -26,6 +30,7 @@ import Data.Codec.JSON as CJ
 import Data.Map as Map
 import Data.Maybe as Maybe
 import Data.String as String
+import Data.Symbol (class IsSymbol)
 import Effect.Aff as Aff
 import Effect.Ref as Ref
 import Iris.Effect (class Has)
@@ -34,6 +39,8 @@ import Iris.Effect.Eff as Eff
 import JSURI as JSURI
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
+import Prim.Row as Row
+import Record as Record
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
@@ -55,14 +62,33 @@ type Handler key value =
 make :: forall k a. CacheKey k a => Handler k a -> Cache k a
 make = Cache
 
-get :: forall k a s e. Has Log s => Cache k a -> k -> Eff s e (Maybe a)
-get (Cache handler) = handler.get
+class Store store key value | store key -> value where
+  get :: forall s e. Has Log s => store -> key -> Eff s e (Maybe value)
+  put :: forall s e. Has Log s => store -> key -> value -> Eff s e Unit
+  delete :: forall s e. Has Log s => store -> key -> Eff s e Unit
 
-put :: forall k a s e. Has Log s => Cache k a -> k -> a -> Eff s e Unit
-put (Cache handler) = handler.put
+instance Store (Cache k a) k a where
+  get (Cache handler) = handler.get
+  put (Cache handler) = handler.put
+  delete (Cache handler) = handler.delete
 
-delete :: forall k a s e. Has Log s => Cache k a -> k -> Eff s e Unit
-delete (Cache handler) = handler.delete
+-- | One in-memory store with a fixed set of keys. Each label selects a
+-- | `Maybe a` field, so the row determines the value type for that key.
+newtype Family row = Family (Ref (Record row))
+
+type role Family nominal
+
+family :: forall row m. MonadEffect m => Record row -> m (Family row)
+family initial = liftEffect $ Family <$> Ref.new initial
+
+instance (IsSymbol label, Row.Cons label (Maybe a) rest row) => Store (Family row) (Proxy label) a where
+  get (Family ref) key = Eff.liftEffect $ Record.get key <$> Ref.read ref
+  put cache key value = Eff.liftEffect $ alter cache key (const (Just value))
+  delete cache key = Eff.liftEffect $ alter cache key (const Nothing)
+
+-- | Keep the read and update in one synchronous step, including in finalizers.
+alter :: forall row label a rest. IsSymbol label => Row.Cons label (Maybe a) rest row => Family row -> Proxy label -> (Maybe a -> Maybe a) -> Effect Unit
+alter (Family ref) key f = Ref.modify_ (Record.modify key f) ref
 
 memory :: forall key value m. CacheKey key value => MonadEffect m => m (Cache key value)
 memory = do

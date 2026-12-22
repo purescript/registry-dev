@@ -60,6 +60,8 @@ import Node.Path as Path
 import Registry.API.V1 (JobId)
 import Registry.App.CLI.Git (GitResult)
 import Registry.App.CLI.Git as Git
+import Registry.App.Effect.Cache (Family)
+import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.GitHub (GitHub)
 import Registry.App.Effect.GitHub as GitHub
 import Registry.App.Effect.Log (Log)
@@ -144,19 +146,26 @@ mirrorPackageSet :: forall s. Has RegistryWrite s => PackageSet -> Eff s String 
 mirrorPackageSet set = Eff.call \(RegistryWrite ops) -> ops.mirrorPackageSet set
 
 -- | The read and write services share complete snapshots of the two checkouts.
-newtype CacheRef = CacheRef (Ref { manifests :: Maybe ManifestIndex, metadata :: Maybe (Map PackageName Metadata) })
+newtype CacheRef = CacheRef
+  ( Family
+      ( allManifests :: Maybe ManifestIndex
+      , allMetadata :: Maybe (Map PackageName Metadata)
+      )
+  )
 
 newCacheRef :: forall m. MonadEffect m => m CacheRef
-newCacheRef = liftEffect $ CacheRef <$> Ref.new { manifests: Nothing, metadata: Nothing }
+newCacheRef = CacheRef <$> Cache.family { allManifests: Nothing, allMetadata: Nothing }
 
-cacheManifests :: forall s e. CacheRef -> ManifestIndex -> Eff s e Unit
-cacheManifests (CacheRef ref) index = Eff.liftEffect $ Ref.modify_ (_ { manifests = Just index }) ref
+manifestsKey :: Proxy "allManifests"
+manifestsKey = Proxy
+
+metadataKey :: Proxy "allMetadata"
+metadataKey = Proxy
 
 -- A single entry can update a full snapshot, but must never seed one.
 cacheMetadataEntry :: forall s e. CacheRef -> PackageName -> Metadata -> Eff s e Unit
-cacheMetadataEntry (CacheRef ref) name metadata = Eff.liftEffect $ Ref.modify_
-  (\cache -> cache { metadata = Map.insert name metadata <$> cache.metadata })
-  ref
+cacheMetadataEntry (CacheRef cache) name metadata =
+  Eff.liftEffect $ Cache.alter cache metadataKey (map (Map.insert name metadata))
 
 -- | A legend for repositories that can be fetched and committed to.
 data RepoKey
@@ -267,8 +276,8 @@ pull env repoKey = do
     case exit of
       Fiber.Succeeded Git.NoChange -> pure unit
       _ -> case repoKey of
-        RegistryRepo -> Ref.modify_ (_ { metadata = Nothing }) cache
-        ManifestIndexRepo -> Ref.modify_ (_ { manifests = Nothing }) cache
+        RegistryRepo -> Cache.alter cache metadataKey (const Nothing)
+        ManifestIndexRepo -> Cache.alter cache manifestsKey (const Nothing)
         LegacyPackageSetsRepo -> pure unit
     case exit of
       Fiber.Succeeded _ -> do
@@ -326,18 +335,16 @@ liveRead env = do
       refreshIndex = do
         let indexPath = repoPath env ManifestIndexRepo
         index <- readManifestIndexFromDisk indexPath
-        cacheManifests env.cacheRef index
+        Cache.put cache manifestsKey index
         pure index
 
     result <- Eff.mapError (append "Could not read manifests because the manifest index repo could not be checked: ") (pull env ManifestIndexRepo)
     case result of
-      Git.NoChange -> do
-        { manifests } <- Eff.liftEffect $ Ref.read cache
-        case manifests of
-          Nothing -> do
-            Log.info "No cached manifest index, reading from disk..."
-            refreshIndex
-          Just cached -> pure cached
+      Git.NoChange -> Cache.get cache manifestsKey >>= case _ of
+        Nothing -> do
+          Log.info "No cached manifest index, reading from disk..."
+          refreshIndex
+        Just cached -> pure cached
       Git.Changed -> do
         Log.info "Manifest index has changed, replacing cache..."
         refreshIndex
@@ -376,8 +383,8 @@ liveRead env = do
 
     pullRegistry env "metadata" >>= case _ of
       Git.NoChange -> do
-        snapshot <- Eff.liftEffect $ Ref.read cache
-        case snapshot.metadata of
+        snapshot <- Cache.get cache metadataKey
+        case snapshot of
           Nothing -> readMetadataFromDisk
           Just allMetadata -> case Map.lookup name allMetadata of
             Nothing -> do
@@ -406,18 +413,15 @@ liveRead env = do
         let metadataDir = Path.concat [ dir, Constants.metadataDirectory ]
         Log.info $ "Reading metadata for all packages from directory " <> metadataDir
         allMetadata <- readAllMetadataFromDisk metadataDir
-        Eff.liftEffect $ Ref.modify_ (_ { metadata = Just allMetadata }) cache
+        Cache.put cache metadataKey allMetadata
         pure allMetadata
 
     pullRegistry env "metadata" >>= case _ of
-      Git.NoChange -> do
-        { metadata } <- Eff.liftEffect $ Ref.read cache
-        case metadata of
-          Nothing -> do
-            Log.info "No cached metadata map, reading from disk..."
-            refreshMetadata
-          Just cached ->
-            pure cached
+      Git.NoChange -> Cache.get cache metadataKey >>= case _ of
+        Nothing -> do
+          Log.info "No cached metadata map, reading from disk..."
+          refreshMetadata
+        Just cached -> pure cached
       Git.Changed -> do
         Log.info "Registry repo has changed, replacing metadata cache..."
         refreshMetadata
@@ -473,6 +477,8 @@ liveWrite env = do
     , mirrorPackageSet: \set -> Eff.provide services (mirrorLegacyPackageSet set)
     }
   where
+  CacheRef cache = env.cacheRef
+
   saveManifest manifest@(Manifest { name, version }) = do
     let formatted = formatPackageVersion name version
     Log.info $ "Writing manifest for " <> formatted <> ":\n" <> printJson Manifest.codec manifest
@@ -491,7 +497,7 @@ liveWrite env = do
         case result of
           Git.NoChange -> Log.info "Did not commit manifest because it did not change."
           Git.Changed -> Log.info "Wrote and committed manifest."
-        cacheManifests env.cacheRef updated
+        Cache.put cache manifestsKey updated
 
   removeManifest name version = do
     let formatted = formatPackageVersion name version
@@ -511,7 +517,7 @@ liveWrite env = do
         case commitResult of
           Git.NoChange -> Log.info "Did not commit manifest because it already didn't exist."
           Git.Changed -> Log.info "Wrote and committed manifest."
-        cacheManifests env.cacheRef updated
+        Cache.put cache manifestsKey updated
 
   saveMetadata name metadata = do
     let printedName = PackageName.print name

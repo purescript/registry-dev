@@ -24,11 +24,26 @@ instance FsEncodable Count Int where
 
 spec :: Spec.Spec Unit
 spec = do
+  Spec.it "updates and invalidates independently typed entries in one family" do
+    let
+      count = Proxy @"count"
+      name = Proxy @"name"
+    cache <- Cache.family { count: Nothing :: Maybe Int, name: Nothing :: Maybe String }
+    runBaseEffects (Cache.put cache name "prelude")
+    liftEffect $ Cache.alter cache count (map (_ + 1))
+    runBaseEffects (Cache.get cache count) >>= Assert.shouldEqual Nothing
+    runBaseEffects (Cache.put cache count 7)
+    liftEffect $ Cache.alter cache count (map (_ + 1))
+    runBaseEffects (Cache.get cache name) >>= Assert.shouldEqual (Just "prelude")
+    runBaseEffects (Cache.delete cache name)
+    runBaseEffects (Cache.get cache name) >>= Assert.shouldEqual Nothing
+    runBaseEffects (Cache.get cache count) >>= Assert.shouldEqual (Just 8)
+
   Spec.it "promotes disk hits and writes and deletes through both layers" do
     Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do
       front <- Cache.memory
       let
-        disk = Cache.fs dir
+        disk = Cache.fs dir :: Cache Count Int
         cache = Cache.layered front disk
         key = Count "foo/bar @1"
         path = Path.concat [ dir, "foo_bar__%241" ]
