@@ -19,6 +19,7 @@ import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub as GitHub
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
 import Registry.Operation (AuthenticatedPackageOperation(..))
@@ -193,7 +194,7 @@ setupGitHubScript = do
 runDailyImporterScript :: E2E Unit
 runDailyImporterScript = do
   { resourceEnv, registryEnv, githubEnv } <- setupGitHubScript
-  result <- liftAff $ DailyImporter.runDailyImport Quiet registryEnv githubEnv DailyImporter.Submit resourceEnv.registryApiUrl
+  result <- liftAff $ Iris.toAff $ DailyImporter.runDailyImport Quiet registryEnv githubEnv DailyImporter.Submit resourceEnv.registryApiUrl
   case result of
     Left err -> liftAff $ Aff.throwError $ Aff.error $ "DailyImporter failed: " <> err
     Right _ -> pure unit
@@ -202,7 +203,7 @@ runDailyImporterScript = do
 runPackageTransferrerScript :: E2E Unit
 runPackageTransferrerScript = do
   { privateKey, resourceEnv, registryEnv, githubEnv } <- setupGitHubScript
-  result <- liftAff $ PackageTransferrer.runPackageTransferrer Quiet registryEnv githubEnv PackageTransferrer.Submit (Just privateKey) resourceEnv.registryApiUrl
+  result <- liftAff $ Iris.toAff $ PackageTransferrer.runPackageTransferrer Quiet registryEnv githubEnv PackageTransferrer.Submit (Just privateKey) resourceEnv.registryApiUrl
   case result of
     Left err -> liftAff $ Aff.throwError $ Aff.error $ "PackageTransferrer failed: " <> err
     Right _ -> pure unit
@@ -211,7 +212,7 @@ runPackageTransferrerScript = do
 runPackageSetUpdaterScript :: E2E Unit
 runPackageSetUpdaterScript = do
   { resourceEnv, registryEnv } <- setupRegistryScript
-  result <- liftAff $ PackageSetUpdater.runPackageSetUpdater Quiet registryEnv PackageSetUpdater.Submit resourceEnv.registryApiUrl
+  result <- liftAff $ Iris.toAff $ PackageSetUpdater.runPackageSetUpdater Quiet registryEnv PackageSetUpdater.Submit resourceEnv.registryApiUrl
   case result of
     Left err -> liftAff $ Aff.throwError $ Aff.error $ "PackageSetUpdater failed: " <> err
     Right _ -> pure unit

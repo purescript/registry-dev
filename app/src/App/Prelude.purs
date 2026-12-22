@@ -61,7 +61,7 @@ import Data.TraversableWithIndex (forWithIndex) as Extra
 import Data.Tuple (Tuple(..), fst, snd) as Extra
 import Data.Tuple.Nested ((/\)) as Extra
 import Effect (Effect) as Extra
-import Effect.Aff (Aff, launchAff_, try) as Extra
+import Effect.Aff (Aff) as Extra
 import Effect.Aff as Aff
 import Effect.Aff.Class (class MonadAff, liftAff) as Extra
 import Effect.Class (class MonadEffect, liftEffect) as Extra

@@ -10,12 +10,13 @@ import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Record as CJ.Record
 import Data.String as String
-import Effect.Aff (Milliseconds(..))
+import Effect.Aff as Aff
 import JSON as JSON
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
 import Node.Process as Process
 import Registry.App.GitHubIssue as GitHubIssue
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.Tmp as Tmp
 import Registry.Operation as Operation
 import Test.E2E.Support.Client as Client
@@ -106,15 +107,14 @@ runWorkflow eventJson = do
   liftAff $ FS.Aff.writeTextFile UTF8 eventPath eventJson
   liftEffect $ Process.setEnv "GITHUB_EVENT_PATH" eventPath
 
-  originalCwd <- liftEffect Process.cwd
-  liftEffect $ Process.chdir stateDir
-
-  envResult <- liftAff GitHubIssue.initializeGitHub
-  for_ envResult \env -> do
-    let testEnv = env { pollConfig = { interval: Milliseconds 500.0 }, logVerbosity = Quiet }
-    liftAff $ void $ GitHubIssue.runGitHubIssue testEnv
-
-  liftEffect $ Process.chdir originalCwd
+  liftAff $ Aff.bracket (liftEffect Process.cwd) (liftEffect <<< Process.chdir) \_ -> do
+    liftEffect $ Process.chdir stateDir
+    result <- Iris.toAff do
+      envResult <- GitHubIssue.initializeGitHub
+      for_ envResult \env -> do
+        let testEnv = env { pollConfig = { intervalMs: 500 }, logVerbosity = Quiet }
+        void $ GitHubIssue.runGitHubIssue testEnv
+    either (Aff.throwError <<< Aff.error) pure result
 
   WireMock.getGithubRequests
 

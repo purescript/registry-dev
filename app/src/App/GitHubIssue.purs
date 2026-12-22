@@ -15,10 +15,9 @@ import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.DateTime (DateTime)
-import Data.Int as Int
 import Data.String as String
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
+import Effect.Exception as Exception
 import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
@@ -28,10 +27,10 @@ import JSON as JSON
 import JSON.Object as CJ.Object
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
-import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.API as API
 import Registry.App.Auth as Auth
+import Registry.App.CLI as CLI
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub (GitHub)
 import Registry.App.Effect.GitHub as GitHub
@@ -41,25 +40,18 @@ import Registry.App.Iris.Aff as Iris
 import Registry.App.JobClient as JobClient
 import Registry.Constants as Constants
 import Registry.Foreign.JsonRepair as JsonRepair
-import Registry.Foreign.Octokit (GitHubError, GitHubToken, IssueNumber(..), Octokit)
+import Registry.Foreign.Octokit (GitHubError, IssueNumber(..), Octokit)
 import Registry.Foreign.Octokit as Octokit
 import Registry.Operation (AuthenticatedData, PackageOperation(..), PackageSetOperation(..))
 import Registry.Operation as Operation
 
 main :: Effect Unit
-main = launchAff_ $ do
-  initializeGitHub >>= case _ of
-    Nothing -> pure unit
-    Just env -> do
-      result <- runGitHubIssue env
-      case result of
-        Left err -> do
-          let issue = issueActions env.octokit env.issue
-          void $ Iris.toAff $ issue.comment ("❌ " <> err)
-          liftEffect $ Process.exit' 1
-        Right _ ->
-          -- Issue closing is handled inside runGitHubIssue
-          pure unit
+main = CLI.run do
+  event <- initializeGitHub
+  for_ event \env -> Eff.catch (void $ runGitHubIssue env) \err -> do
+    let issue = issueActions env.octokit env.issue
+    void $ Eff.attempt $ issue.comment ("❌ " <> err)
+    Eff.fail err
 
 type IssueActions =
   { comment :: String -> Eff None GitHubError Unit
@@ -70,7 +62,11 @@ issueActions :: Octokit -> IssueNumber -> IssueActions
 issueActions octokit issue = do
   let
     address = Constants.registry
-    write request = Iris.fromAff (Octokit.request octokit request) >>= either Eff.fail pure
+    write request = do
+      result <- Time.timeout 30_000 $ Iris.fromAff (Octokit.request octokit request)
+      case result of
+        Nothing -> Eff.fail $ Octokit.UnexpectedError "GitHub issue update timed out"
+        Just value -> either Eff.fail pure value
   { comment: \body -> write $ Octokit.createCommentRequest { address, issue, body }
   , close: write $ Octokit.closeIssueRequest { address, issue }
   }
@@ -80,10 +76,10 @@ report :: forall s e. Has Log s => Eff None GitHubError Unit -> Eff s e Unit
 report action = Eff.catch (Eff.expand action) \err ->
   Log.warn $ "Failed to update GitHub issue: " <> Octokit.printGitHubError err
 
-runGitHubIssue :: GitHubEventEnv -> Aff (Either String Boolean)
+runGitHubIssue :: GitHubEventEnv -> Eff None String Boolean
 runGitHubIssue env = do
   let cache = Path.concat [ scratchDir, ".cache" ]
-  ref <- GitHub.newCacheRef
+  ref <- Eff.liftEffect GitHub.newCacheRef
 
   let
     services = Assembly.closed Assembly.do
@@ -93,7 +89,7 @@ runGitHubIssue env = do
     issue = issueActions env.octokit env.issue
     registryApiUrl = env.resourceEnv.registryApiUrl
 
-  Iris.toAff $ Assembly.run services do
+  Assembly.run services do
     submission <- case env.operation of
       Left packageSetOp@(PackageSetUpdate payload) ->
         JobClient.PackageSetUpdate <$> signPackageSetIfTrustee signer packageSetOp payload
@@ -136,7 +132,7 @@ pollAndReport issue pollConfig fetchJob = go Nothing 0
         report $ issue.comment $ "❌ Failed to poll job status after " <> show maxConsecutiveErrors <> " consecutive errors"
         pure false
     | otherwise = do
-        Time.sleep $ Int.floor $ unwrap pollConfig.interval
+        Time.sleep pollConfig.intervalMs
         Eff.attempt (fetchJob lastTimestamp) >>= case _ of
           Left err -> do
             Log.error $ "Error polling job: " <> JobClient.printError err
@@ -171,48 +167,45 @@ pollAndReport issue pollConfig fetchJob = go Nothing 0
 
 -- | Configuration for polling job status
 type PollConfig =
-  { interval :: Aff.Milliseconds
+  { intervalMs :: Int
   }
 
 -- | Poll every five seconds until the server reports job completion.
 defaultPollConfig :: PollConfig
 defaultPollConfig =
-  { interval: Aff.Milliseconds 5000.0
+  { intervalMs: 5_000
   }
 
 type GitHubEventEnv =
   { octokit :: Octokit
-  , token :: GitHubToken
   , issue :: IssueNumber
   , username :: String
   , operation :: Either PackageSetOperation PackageOperation
-  , publicKey :: String
   , privateKey :: String
   , resourceEnv :: Env.ResourceEnv
   , pollConfig :: PollConfig
   , logVerbosity :: LogVerbosity
   }
 
-initializeGitHub :: Aff (Maybe GitHubEventEnv)
+initializeGitHub :: Eff None String (Maybe GitHubEventEnv)
 initializeGitHub = do
-  token <- Env.lookupRequired Env.pacchettibottiToken
-  publicKey <- Env.lookupRequired Env.pacchettibottiED25519Pub
-  privateKey <- Env.lookupRequired Env.pacchettibottiED25519
-  resourceEnv <- Env.lookupResourceEnv
-  eventPath <- Env.lookupRequired Env.githubEventPath
+  token <- Eff.liftEffect $ Env.lookupRequired Env.pacchettibottiToken
+  privateKey <- Eff.liftEffect $ Env.lookupRequired Env.pacchettibottiED25519
+  resourceEnv <- Eff.liftEffect Env.lookupResourceEnv
+  eventPath <- Eff.liftEffect $ Env.lookupRequired Env.githubEventPath
 
-  octokit <- Octokit.newOctokit token resourceEnv.githubApiUrl
+  octokit <- Eff.liftEffect $ Octokit.newOctokit token resourceEnv.githubApiUrl
 
   readOperation eventPath >>= case _ of
     NotJson ->
       pure Nothing
 
     DecodedOperation _ "pacchettibotti" _ -> do
-      Console.log "Skipping operation from pacchettibotti to avoid feedback loops."
+      Eff.liftEffect $ Console.log "Skipping operation from pacchettibotti to avoid feedback loops."
       pure Nothing
 
     MalformedJson _ "pacchettibotti" _ -> do
-      Console.log "Skipping malformed JSON from pacchettibotti to avoid feedback loops."
+      Eff.liftEffect $ Console.log "Skipping malformed JSON from pacchettibotti to avoid feedback loops."
       pure Nothing
 
     MalformedJson issue _ err -> do
@@ -226,18 +219,14 @@ initializeGitHub = do
           ]
 
       let actions = issueActions octokit issue
-      Iris.toAff (actions.comment comment) >>= case _ of
-        Left githubError -> Aff.throwError $ Aff.error $ Octokit.printGitHubError githubError
-        Right _ -> pure Nothing
+      Eff.mapError Octokit.printGitHubError (actions.comment comment) $> Nothing
 
     DecodedOperation issue username operation -> do
       pure $ Just
         { octokit
-        , token
         , issue
         , username
         , operation
-        , publicKey
         , privateKey
         , resourceEnv
         , pollConfig: defaultPollConfig
@@ -251,15 +240,15 @@ data OperationDecoding
 
 derive instance Eq OperationDecoding
 
-readOperation :: FilePath -> Aff OperationDecoding
+readOperation :: FilePath -> Eff None String OperationDecoding
 readOperation eventPath = do
-  fileContents <- FS.Aff.readTextFile UTF8 eventPath
+  fileContents <- Eff.mapError Exception.message $ Iris.tryAff $ FS.Aff.readTextFile UTF8 eventPath
 
   IssueEvent { issueNumber, body, username } <- case JSON.parse fileContents >>= decodeIssueEvent of
     Left err ->
       -- If we don't receive a valid event path or the contents can't be decoded
       -- then this is a catastrophic error and we exit the workflow.
-      Aff.throwError $ Aff.error $ "Error while parsing json from " <> eventPath <> " : " <> err
+      Eff.fail $ "Error while parsing json from " <> eventPath <> " : " <> err
     Right event ->
       pure event
 
@@ -288,12 +277,12 @@ readOperation eventPath = do
           ]
 
   case JSON.parse (JsonRepair.tryRepair (firstObject body)) of
-    Left err -> do
+    Left err -> Eff.liftEffect do
       Console.log "Not JSON."
       Console.logShow { err, body }
       pure NotJson
     Right json -> case decodeOperation json of
-      Left jsonError -> do
+      Left jsonError -> Eff.liftEffect do
         let printedError = CJ.DecodeError.print jsonError
         Console.log $ "Malformed JSON:\n" <> printedError
         Console.log $ "Received body:\n" <> body

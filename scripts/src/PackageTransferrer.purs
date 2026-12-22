@@ -19,16 +19,12 @@ import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Map as Map
 import Data.String as String
-import Effect.Class.Console as Console
-import Iris.Effect (class Has, type (&))
+import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import JSON as JSON
-import Node.Path as Path
-import Node.Process as Process
 import Registry.App.Auth as Auth
-import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub (GitHub, GitHubEnv)
 import Registry.App.Effect.GitHub as GitHub
@@ -36,14 +32,13 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Iris.Aff as Iris
 import Registry.App.JobClient as JobClient
-import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
 import Registry.Operation (AuthenticatedPackageOperation(..))
 import Registry.Operation as Operation
 import Registry.Operation.Validation as Operation.Validation
 import Registry.PackageName as PackageName
+import Registry.Scripts.CLI as CLI
 
 data Mode = DryRun | Submit
 
@@ -60,58 +55,25 @@ parser = Arg.choose "command"
   ]
 
 main :: Effect Unit
-main = launchAff_ do
-  args <- Array.drop 2 <$> liftEffect Process.argv
-
-  let description = "Check for moved packages and submit transfer jobs to the registry API."
-  mode <- case Arg.parseArgs "package-transferrer" description parser args of
-    Left err -> Console.log (Arg.printArgError err) *> liftEffect (Process.exit' 1)
-    Right command -> pure command
-
-  Env.loadEnvFile ".env"
-  resourceEnv <- Env.lookupResourceEnv
-  token <- Env.lookupRequired Env.githubToken
-
-  -- Only require pacchettibotti keys in submit mode
+main = CLI.run "package-transferrer" description parser \mode -> do
+  resourceEnv <- Eff.liftEffect Env.lookupResourceEnv
+  registryEnv <- Eff.liftEffect CLI.registryEnv
+  githubEnv <- Eff.liftEffect $ CLI.githubEnv resourceEnv.githubApiUrl
   maybePrivateKey <- case mode of
     DryRun -> pure Nothing
-    Submit -> Just <$> Env.lookupRequired Env.pacchettibottiED25519
+    Submit -> Just <$> Eff.liftEffect (Env.lookupRequired Env.pacchettibottiED25519)
+  runPackageTransferrer Normal registryEnv githubEnv mode maybePrivateKey resourceEnv.registryApiUrl
+  where
+  description = "Check for moved packages and submit transfer jobs to the registry API."
 
-  githubCacheRef <- GitHub.newCacheRef
-  registryCacheRef <- Registry.newCacheRef
-  let cache = Path.concat [ scratchDir, ".cache" ]
-
-  octokit <- Octokit.newOctokit token resourceEnv.githubApiUrl
-  debouncer <- Registry.newDebouncer
-
-  let
-    githubEnv = { octokit, cache, ref: githubCacheRef, githubApiUrl: resourceEnv.githubApiUrl }
-
-    registryEnv :: Registry.RegistryEnv
-    registryEnv =
-      { jobId: Nothing
-      , pull: Git.Autostash
-      , write: Registry.ReadOnly
-      , repos: Registry.defaultRepos
-      , workdir: scratchDir
-      , debouncer
-      , cacheRef: registryCacheRef
-      }
-
-  runPackageTransferrer Normal registryEnv githubEnv mode maybePrivateKey resourceEnv.registryApiUrl >>= case _ of
-    Left err -> do
-      Console.error $ "Error: " <> err
-      liftEffect $ Process.exit' 1
-    Right _ -> pure unit
-
-runPackageTransferrer :: LogVerbosity -> Registry.RegistryEnv -> GitHubEnv -> Mode -> Maybe String -> URL -> Aff (Either String Unit)
+runPackageTransferrer :: LogVerbosity -> Registry.RegistryEnv -> GitHubEnv -> Mode -> Maybe String -> URL -> Eff None String Unit
 runPackageTransferrer verbosity registryEnv githubEnv mode maybePrivateKey url = do
   let
     services = Assembly.closed Assembly.do
       Assembly.provide (Log.terminal verbosity)
       Assembly.service (Registry.liveRead registryEnv)
       Assembly.service (GitHub.live githubEnv)
-  Iris.toAff $ Assembly.run services (transferPackages mode maybePrivateKey url)
+  Assembly.run services (transferPackages mode maybePrivateKey url)
 
 transferPackages :: forall s. Has (RegistryRead & GitHub & Log) s => Mode -> Maybe String -> URL -> Eff s String Unit
 transferPackages mode maybePrivateKey registryApiUrl = do

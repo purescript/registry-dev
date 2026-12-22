@@ -19,26 +19,23 @@ import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Map as Map
 import Data.Time.Duration (Hours(..))
-import Effect.Class.Console as Console
-import Iris.Effect (class Has, type (&))
+import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import JSON as JSON
-import Node.Process as Process
-import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.PackageSets as PackageSets
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Iris.Aff as Iris
 import Registry.App.JobClient as JobClient
 import Registry.Operation (PackageSetOperation(..))
 import Registry.Operation as Operation
 import Registry.PackageName as PackageName
 import Registry.PackageSet (PackageSet(..))
+import Registry.Scripts.CLI as CLI
 import Registry.Version as Version
 
 data Mode = DryRun | Submit
@@ -56,46 +53,20 @@ parser = Arg.choose "command"
   ]
 
 main :: Effect Unit
-main = launchAff_ do
-  args <- Array.drop 2 <$> liftEffect Process.argv
+main = CLI.run "package-set-updater" description parser \mode -> do
+  resourceEnv <- Eff.liftEffect Env.lookupResourceEnv
+  registryEnv <- Eff.liftEffect CLI.registryEnv
+  runPackageSetUpdater Normal registryEnv mode resourceEnv.registryApiUrl
+  where
+  description = "Check for recent uploads and submit package set update jobs to the registry API."
 
-  let description = "Check for recent uploads and submit package set update jobs to the registry API."
-  mode <- case Arg.parseArgs "package-set-updater" description parser args of
-    Left err -> Console.log (Arg.printArgError err) *> liftEffect (Process.exit' 1)
-    Right command -> pure command
-
-  Env.loadEnvFile ".env"
-  resourceEnv <- Env.lookupResourceEnv
-
-  registryCacheRef <- Registry.newCacheRef
-
-  debouncer <- Registry.newDebouncer
-
-  let
-    registryEnv :: Registry.RegistryEnv
-    registryEnv =
-      { jobId: Nothing
-      , pull: Git.Autostash
-      , write: Registry.ReadOnly
-      , repos: Registry.defaultRepos
-      , workdir: scratchDir
-      , debouncer
-      , cacheRef: registryCacheRef
-      }
-
-  runPackageSetUpdater Normal registryEnv mode resourceEnv.registryApiUrl >>= case _ of
-    Left err -> do
-      Console.error $ "Error: " <> err
-      liftEffect $ Process.exit' 1
-    Right _ -> pure unit
-
-runPackageSetUpdater :: LogVerbosity -> Registry.RegistryEnv -> Mode -> URL -> Aff (Either String Unit)
+runPackageSetUpdater :: LogVerbosity -> Registry.RegistryEnv -> Mode -> URL -> Eff None String Unit
 runPackageSetUpdater verbosity env mode url = do
   let
     services = Assembly.closed Assembly.do
       Assembly.provide (Log.terminal verbosity)
       Assembly.service (Registry.liveRead env)
-  Iris.toAff $ Assembly.run services (update nowUTC mode url)
+  Assembly.run services (update nowUTC mode url)
 
 update :: forall s. Has (RegistryRead & Log) s => Effect DateTime -> Mode -> URL -> Eff s String Unit
 update clock mode registryApiUrl = do

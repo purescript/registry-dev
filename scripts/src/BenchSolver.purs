@@ -12,10 +12,14 @@ import Data.Foldable as Foldable
 import Data.Map as Map
 import Data.Set as Set
 import Data.String as String
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
+import Iris.Effect (None)
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import Node.Process as Process
 import Performance.Minibench as Bench
+import Registry.App.CLI as CLI
+import Registry.App.Iris.Aff as Iris
 import Registry.Internal.Codec as Codec
 import Registry.Manifest as Manifest
 import Registry.ManifestIndex as ManifestIndex
@@ -78,8 +82,8 @@ reportCodec = CJ.Record.object
   }
 
 main :: Effect Unit
-main = launchAff_ do
-  args <- Array.drop 2 <$> liftEffect Process.argv
+main = CLI.run do
+  args <- Array.drop 2 <$> Eff.liftEffect Process.argv
   options <- require $ lmap Arg.printArgError $ Arg.parseArgs "bench-solver" "Benchmark local solver workloads (Minibench timings in nanoseconds)."
     ( Arg.fromRecord
         { snapshot: Arg.optional $ Arg.argument [ "--snapshot" ] "Local registry snapshot JSON"
@@ -90,8 +94,8 @@ main = launchAff_ do
     )
     args
   require $ ensure (options.samples >= 2) "--samples must be at least two"
-  snapshot <- traverse (require <=< readJsonFile snapshotCodec) options.snapshot
-  hash <- traverse Sha256.hashFile options.snapshot
+  snapshot <- traverse (require <=< Iris.fromAff <<< readJsonFile snapshotCodec) options.snapshot
+  hash <- traverse (Iris.fromAff <<< Sha256.hashFile) options.snapshot
   real <- require $ maybe (Right []) snapshotWorkloads snapshot
 
   let cases = Array.filter (String.contains (String.Pattern options.filter) <<< _.label) (syntheticWorkloads <> real)
@@ -103,18 +107,18 @@ main = launchAff_ do
 
     let result = work.run unit
 
-    timing <- liftEffect $ Bench.benchWith' options.samples work.run
+    timing <- Eff.liftEffect $ Bench.benchWith' options.samples work.run
     require $ ensure (work.run unit == result) (work.label <> ": result changed after timing")
-    Console.error $ work.label <> ": mean " <> Bench.withUnits timing.mean
+    Eff.liftEffect $ Console.error $ work.label <> ": mean " <> Bench.withUnits timing.mean
     pure { label: work.label, timing, result: lmap (map Solver.printSolverError <<< Array.fromFoldable) result }
   for_ options.baseline \path -> do
-    before <- require =<< readJsonFile reportCodec path
+    before <- require =<< Iris.fromAff (readJsonFile reportCodec path)
     require $ ensure (before.snapshot == hash && before.samples == options.samples && before.node == Process.version) "Different snapshot, sample count, or Node version"
     require $ ensure (map (\r -> { label: r.label, result: r.result }) before.results == map (\r -> { label: r.label, result: r.result }) results) "Changed workloads, resolutions, or diagnostics"
-  Console.log $ printJson reportCodec { node: Process.version, snapshot: hash, samples: options.samples, results }
+  Eff.liftEffect $ Console.log $ printJson reportCodec { node: Process.version, snapshot: hash, samples: options.samples, results }
 
-require :: forall a. Either String a -> Aff a
-require = either (Aff.throwError <<< Aff.error) pure
+require :: forall a. Either String a -> Eff None String a
+require = either Eff.fail pure
 
 ensure :: Boolean -> String -> Either String Unit
 ensure condition message = if condition then Right unit else Left message

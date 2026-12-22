@@ -15,7 +15,6 @@ import Data.Map as Map
 import Data.Set as Set
 import Data.String as String
 import Effect.Aff as Aff
-import Effect.Class.Console (log)
 import Effect.Class.Console as Console
 import Iris.Effect (class Has, type (&))
 import Iris.Effect.Assembly as Assembly
@@ -25,7 +24,6 @@ import Node.FS.Aff as FS.Aff
 import Node.FS.Stats as Stats
 import Node.Path as Path
 import Node.Process as Process
-import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
@@ -37,6 +35,7 @@ import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Internal.Format as Internal.Format
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
+import Registry.Scripts.CLI as CLI
 import Registry.Sha256 as Sha256
 import Registry.Version as Version
 
@@ -44,65 +43,39 @@ parser :: ArgParser Boolean
 parser = Arg.flag [ "--local" ] "Verify against local cache in scratch/ instead of S3" # Arg.boolean # Arg.default false
 
 main :: Effect Unit
-main = launchAff_ do
-  args <- Array.drop 2 <$> liftEffect Process.argv
-  let description = "A script for verifying that the registry and registry-index repos match each other and S3 (or local cache with --local)."
-  localMode <- case Arg.parseArgs "verify-integrity" description parser args of
-    Left err -> Console.log (Arg.printArgError err) *> liftEffect (Process.exit' 1)
-    Right command -> pure command
-
-  -- Environment
-  _ <- Env.loadEnvFile ".env"
-
-  -- Caching
+main = CLI.run "verify-integrity" description parser \localMode -> do
   let cache = Path.concat [ scratchDir, ".cache" ]
-  FS.Extra.ensureDirectory cache
-  registryCacheRef <- Registry.newCacheRef
-
-  -- Registry
-  debouncer <- Registry.newDebouncer
-  let
-    registryEnv :: Registry.RegistryEnv
-    registryEnv =
-      { jobId: Nothing
-      , write: Registry.ReadOnly
-      , pull: Git.Autostash
-      , repos: Registry.defaultRepos
-      , workdir: scratchDir
-      , debouncer
-      , cacheRef: registryCacheRef
-      }
-
-  -- Logging
-  now <- nowUTC
+  Iris.fromAff $ FS.Extra.ensureDirectory cache
+  registryEnv <- Eff.liftEffect CLI.registryEnv
+  now <- Eff.liftEffect nowUTC
   let logDir = Path.concat [ scratchDir, "logs" ]
-  FS.Extra.ensureDirectory logDir
+  Iris.fromAff $ FS.Extra.ensureDirectory logDir
   let logFile = "verify-" <> String.take 19 (Formatter.DateTime.format Internal.Format.iso8601DateTime now) <> ".log"
   let logPath = Path.concat [ logDir, logFile ]
-  log $ "Logs available at " <> logPath
+  Eff.liftEffect $ Console.log $ "Logs available at " <> logPath
 
   let
     services = Assembly.closed Assembly.do
       Assembly.provide (Log.terminal Normal <> Log.file logPath)
       Assembly.service (Registry.liveRead registryEnv)
 
-  result <-
+  success <-
     if localMode then
-      Iris.toAff $ Assembly.run services $ verifyPackages " (local mode)" (verifyPackageLocal cache)
+      Assembly.run services $ verifyPackages " (local mode)" (verifyPackageLocal cache)
     else do
-      { s3ApiUrl, s3BucketUrl } <- Env.lookupResourceEnv
-      s3 <- lift2 { key: _, secret: _ } (Env.lookupRequired Env.spacesKey) (Env.lookupRequired Env.spacesSecret)
+      { s3ApiUrl, s3BucketUrl } <- Eff.liftEffect Env.lookupResourceEnv
+      s3 <- Eff.liftEffect $ lift2 { key: _, secret: _ } (Env.lookupRequired Env.spacesKey) (Env.lookupRequired Env.spacesSecret)
       let
         remoteServices = Assembly.closed Assembly.do
           services
           Assembly.service (Storage.live { s3, cache, s3ApiUrl, s3BucketUrl })
-      Iris.toAff $ Assembly.run remoteServices $ verifyPackages "" \metadata manifests name -> do
+      Assembly.run remoteServices $ verifyPackages "" \metadata manifests name -> do
         published <- Storage.query name
         verifyPackage metadata manifests published name
 
-  case result of
-    Left err -> Console.log err *> liftEffect (Process.exit' 1)
-    Right success -> unless success $ liftEffect (Process.exit' 1)
+  unless success $ Eff.liftEffect (Process.exit' 1)
+  where
+  description = "A script for verifying that the registry and registry-index repos match each other and S3 (or local cache with --local)."
 
 verifyPackages
   :: forall s

@@ -23,14 +23,10 @@ import Data.Map as Map
 import Data.Set as Set
 import Data.String as String
 import Data.Time.Duration (Hours(..))
-import Effect.Class.Console as Console
-import Iris.Effect (class Has, type (&))
+import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
-import Node.Path as Path
-import Node.Process as Process
-import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub (GitHub, GitHubEnv)
 import Registry.App.Effect.GitHub as GitHub
@@ -38,13 +34,13 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Iris.Aff as Iris
 import Registry.App.JobClient as JobClient
 import Registry.App.Legacy.LenientVersion as LenientVersion
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
 import Registry.Operation as Operation
 import Registry.PackageName as PackageName
+import Registry.Scripts.CLI as CLI
 
 data Mode = DryRun | Submit
 
@@ -61,53 +57,22 @@ parser = Arg.choose "command"
   ]
 
 main :: Effect Unit
-main = launchAff_ do
-  args <- Array.drop 2 <$> liftEffect Process.argv
+main = CLI.run "daily-importer" description parser \mode -> do
+  resourceEnv <- Eff.liftEffect Env.lookupResourceEnv
+  registryEnv <- Eff.liftEffect CLI.registryEnv
+  githubEnv <- Eff.liftEffect $ CLI.githubEnv resourceEnv.githubApiUrl
+  runDailyImport Verbose registryEnv githubEnv mode resourceEnv.registryApiUrl
+  where
+  description = "Check for new package versions and submit publish jobs to the registry API."
 
-  let description = "Check for new package versions and submit publish jobs to the registry API."
-  mode <- case Arg.parseArgs "daily-importer" description parser args of
-    Left err -> Console.log (Arg.printArgError err) *> liftEffect (Process.exit' 1)
-    Right command -> pure command
-
-  Env.loadEnvFile ".env"
-  resourceEnv <- Env.lookupResourceEnv
-  token <- Env.lookupRequired Env.githubToken
-
-  githubCacheRef <- GitHub.newCacheRef
-  registryCacheRef <- Registry.newCacheRef
-  let cache = Path.concat [ scratchDir, ".cache" ]
-
-  octokit <- Octokit.newOctokit token resourceEnv.githubApiUrl
-  debouncer <- Registry.newDebouncer
-
-  let
-    githubEnv = { octokit, cache, ref: githubCacheRef, githubApiUrl: resourceEnv.githubApiUrl }
-
-    registryEnv :: Registry.RegistryEnv
-    registryEnv =
-      { jobId: Nothing
-      , pull: Git.Autostash
-      , write: Registry.ReadOnly
-      , repos: Registry.defaultRepos
-      , workdir: scratchDir
-      , debouncer
-      , cacheRef: registryCacheRef
-      }
-
-  runDailyImport Verbose registryEnv githubEnv mode resourceEnv.registryApiUrl >>= case _ of
-    Left err -> do
-      Console.error $ "Error: " <> err
-      liftEffect $ Process.exit' 1
-    Right _ -> pure unit
-
-runDailyImport :: LogVerbosity -> Registry.RegistryEnv -> GitHubEnv -> Mode -> URL -> Aff (Either String Unit)
+runDailyImport :: LogVerbosity -> Registry.RegistryEnv -> GitHubEnv -> Mode -> URL -> Eff None String Unit
 runDailyImport verbosity registryEnv githubEnv mode url = do
   let
     services = Assembly.closed Assembly.do
       Assembly.provide (Log.terminal verbosity)
       Assembly.service (Registry.liveRead registryEnv)
       Assembly.service (GitHub.live githubEnv)
-  Iris.toAff $ Assembly.run services (importDaily nowUTC mode url)
+  Assembly.run services (importDaily nowUTC mode url)
 
 importDaily :: forall s. Has (RegistryRead & GitHub & Log) s => Effect DateTime -> Mode -> URL -> Eff s String Unit
 importDaily clock mode registryApiUrl = do

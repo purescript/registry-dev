@@ -8,7 +8,6 @@ import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Map as Map
-import Data.Time.Duration (Milliseconds(..))
 import Effect.Ref as Ref
 import Iris.Effect.Eff as Eff
 import Iris.Effect.Environment as Environment
@@ -65,7 +64,7 @@ spec = do
         , close: Eff.liftEffect $ Ref.modify_ (flip Array.snoc "close") writes
         }
     result <- Iris.toAff $ Eff.provide (Environment.singleton (Log.terminal Quiet)) $
-      GitHubIssue.pollAndReport issue { interval: Milliseconds 0.0 } fetch
+      GitHubIssue.pollAndReport issue { intervalMs: 0 } fetch
     Assert.shouldEqualRight false result
     liftEffect (Ref.read polls) >>= Assert.shouldEqual 5
     liftEffect (Ref.read writes) >>= Assert.shouldEqual [ "❌ Failed to poll job status after 5 consecutive errors" ]
@@ -85,8 +84,8 @@ decodeEventsToOps = do
         , location: Nothing
         }
 
-    res <- GitHubIssue.readOperation $ Path.concat [ "app", "fixtures", "update_issue_comment.json" ]
-    res `Assert.shouldEqual` GitHubIssue.DecodedOperation issueNumber username (Right operation)
+    res <- Iris.toAff $ GitHubIssue.readOperation $ Path.concat [ "app", "fixtures", "update_issue_comment.json" ]
+    Assert.shouldEqualRight (GitHubIssue.DecodedOperation issueNumber username (Right operation)) res
 
   Spec.it "decodes an Addition operation" do
     let
@@ -101,8 +100,8 @@ decodeEventsToOps = do
         , resolutions: Just $ Map.fromFoldable [ Utils.unsafePackageName "prelude" /\ Utils.unsafeVersion "1.0.0" ]
         }
 
-    res <- GitHubIssue.readOperation $ Path.concat [ "app", "fixtures", "addition_issue_created.json" ]
-    res `Assert.shouldEqual` GitHubIssue.DecodedOperation issueNumber username (Right operation)
+    res <- Iris.toAff $ GitHubIssue.readOperation $ Path.concat [ "app", "fixtures", "addition_issue_created.json" ]
+    Assert.shouldEqualRight (GitHubIssue.DecodedOperation issueNumber username (Right operation)) res
 
   Spec.it "decodes a Package Set Update operation" do
     let
@@ -116,8 +115,8 @@ decodeEventsToOps = do
             ]
         }
 
-    res <- GitHubIssue.readOperation $ Path.concat [ "app", "fixtures", "package-set-update_issue_created.json" ]
-    res `Assert.shouldEqual` GitHubIssue.DecodedOperation issueNumber username (Left operation)
+    res <- Iris.toAff $ GitHubIssue.readOperation $ Path.concat [ "app", "fixtures", "package-set-update_issue_created.json" ]
+    Assert.shouldEqualRight (GitHubIssue.DecodedOperation issueNumber username (Left operation)) res
 
   Spec.it "decodes lenient JSON" do
     let
