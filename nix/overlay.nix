@@ -5,49 +5,13 @@
 # Architecture:
 #   - Apps (in ./app): Server and GitHub importer that share compiled dependencies
 #   - Scripts (in ./scripts): CLI utilities that depend on the app code
-#   - Build optimization: Apps share a pre-compiled output (app) since they
-#     use the same dependencies and source. Scripts also use this to avoid recompiling.
+#   - Iris compiles the workspace once. Each executable bundles its own entry point.
 {
   spagoSrc,
   npmSrc,
 }:
 final: prev:
 let
-  # Shared optimized output for apps. Both registry-server and registry-github-importer
-  # are built from ./app with the same dependencies, so we compile once and reuse.
-  app = prev.stdenv.mkDerivation {
-    name = "registry-app-optimized";
-    src = ../app;
-    nativeBuildInputs = [ prev.purs-backend-es-unstable ];
-
-    phases = [
-      "buildPhase"
-      "installPhase"
-    ];
-
-    buildPhase = ''
-      # Link dependencies
-      ln -s ${final.registry-package-lock}/node_modules .
-      ln -s ${final.registry-spago-lock}/output .
-
-      # Compile PureScript to JavaScript using purs-backend-es
-      purs-backend-es build
-    '';
-
-    installPhase = ''
-      mkdir $out
-      cp -r output-es $out/output
-
-      # purs-backend-es doesn't copy foreign files, so we need to manually include them
-      for dir in output/*/; do
-        subdir=$(basename "$dir")
-        if [ -f "output/$subdir/foreign.js" ]; then
-          cp "output/$subdir/foreign.js" "$out/output/$subdir/"
-        fi
-      done
-    '';
-  };
-
   # Map of script name -> { module, description }
   scripts = {
     daily-importer = {
@@ -76,7 +40,6 @@ let
       module,
       description,
       src,
-      spagoLock,
       extraInstall ? "",
     }:
     {
@@ -88,6 +51,7 @@ let
       nodejs,
       registry-runtime-deps,
       registry-package-lock,
+      registry-spago-lock,
     }:
     let
       entrypoint = writeText "entrypoint.js" ''
@@ -113,7 +77,7 @@ let
       buildPhase = ''
         runHook preBuild
         ln -s ${registry-package-lock}/node_modules .
-        cp -r ${spagoLock}/output .
+        cp -r ${registry-spago-lock}/output .
         cp ${entrypoint} entrypoint.js
         esbuild entrypoint.js \
           --bundle \
@@ -137,13 +101,15 @@ let
     };
 in
 {
-  # Spago lock: compiled PureScript dependencies for the entire workspace
+  iris = prev.callPackage ./iris.nix { };
+
+  # Iris calls Spago to fetch dependencies from the cache prepared by mkSpagoDerivation.
   registry-spago-lock = prev.mkSpagoDerivation {
     name = "registry";
     src = spagoSrc;
     nativeBuildInputs = [
       final.spago
-      prev.purescript
+      final.iris
     ];
     buildPhase = ''
       # mkSpagoDerivation places the registry cache at the Linux path
@@ -153,7 +119,7 @@ in
         mkdir -p "$HOME/Library/Caches"
         ln -s "$HOME/.cache/spago-nodejs" "$HOME/Library/Caches/spago-nodejs"
       fi
-      spago build
+      iris build
     '';
     installPhase = "mkdir $out; cp -r * $out";
   };
@@ -182,10 +148,9 @@ in
         ln -s ${final.registry-spago-lock}/output .
         ln -s ${final.registry-package-lock}/node_modules .
         mkdir -p $out
-        esbuild --bundle --platform=browser --outfile=$out/app.js <<'EOF'
-        import { main } from "./output/Dashboard.Main/index.js";
-        main();
-        EOF
+        mkdir dashboard
+        cp ${../dashboard/entry.js} dashboard/entry.js
+        esbuild dashboard/entry.js --bundle --platform=browser --outfile=$out/app.js
         cp ${../dashboard/index.html} $out/index.html
         cp -r ${../dashboard/static} $out/static
       '';
@@ -237,7 +202,6 @@ in
     module = "Registry.App.Main";
     description = "PureScript Registry API server";
     src = ../app;
-    spagoLock = app;
     # Keep runtime schemas in the server closure rather than relying on a
     # separately referenced source path in the deployed environment.
     extraInstall = ''
@@ -251,7 +215,6 @@ in
     module = "Registry.App.GitHubIssue";
     description = "Import packages from GitHub issues";
     src = ../app;
-    spagoLock = app;
   }) { };
 
   # Scripts - generated from the scripts attrset with module and description
@@ -264,7 +227,6 @@ in
       module = info.module;
       description = info.description;
       src = ../scripts/src;
-      spagoLock = final.registry-spago-lock;
     }) { }
   )
 ) scripts

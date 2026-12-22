@@ -8,7 +8,7 @@
     "lib"
   ],
   "scripts": {
-    "dashboard:dev": "spago bundle -p registry-dashboard --module Dashboard.Main --platform browser --bundle-type app --outfile ../dashboard/app.js --bundler-args '--watch=forever' --bundler-args '--servedir=./dashboard'",
-    "dashboard:build": "spago bundle -p registry-dashboard --module Dashboard.Main --platform browser --bundle-type app --outfile ../dashboard/app.js"
+    "dashboard:dev": "npm run dashboard:build -- --watch=forever --servedir=dashboard",
+    "dashboard:build": "iris build && esbuild dashboard/entry.js --bundle --platform=browser --outfile=dashboard/app.js"
   }
 }

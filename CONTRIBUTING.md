@@ -19,15 +19,15 @@ Install the locked JavaScript dependencies inside the Nix shell, then build and 
 npm ci --omit=optional --no-audit --no-fund
 
 # Build the source
-spago build
+iris build
 
 # Run the tests
-spago test
+iris test
 ```
 
 Repeat the npm install step when the dependencies or Node version change.
 
-> NOTE: You don't strictly need Nix to work on the registry; if you are contributing PureScript changes only then you can get away with just `purs` and `spago`, but be aware that some tests will fail on your machine, you may see database errors, and you will not be able to run integration tests.
+[Iris](https://github.com/purefunctor/purescript-iris) compiles the Registry itself. It calls Spago to fetch dependencies from `spago.lock`. The Registry still uses `purs` to compile packages submitted for publication and check compiler compatibility. The Nix shell supplies both compilers and the tools the tests need.
 
 ## Repository Structure
 
@@ -64,7 +64,7 @@ The registry server requires a `.env` file and an initialized database. To run t
 dbmate up
 
 # 2. Run the server (from the nix shell)
-cd app && spago run
+iris run -p registry-app
 ```
 
 The server will load environment variables from the `.env` file in the project root and run on port 8080 by default.
@@ -153,7 +153,7 @@ nix run .#daily-importer
 
 The [.env.example](./.env.example) file lists out a number of environment variables that you can set. Scripts that require environment variables will fail at startup if the required env var is not found, so you can add only the ones you need to your .env file.
 
-## Upgrading the PureScript Compiler
+## Upgrading the PureScript Compiler for Published Packages
 
 When a new compiler release is added to `purescript-overlay`, the registry needs a small set of changes:
 
@@ -165,7 +165,7 @@ nix flake update purescript-overlay
 nix develop --command purs --version
 ```
 
-If the compiler bump causes source incompatibilities, fix them in the PureScript code and re-run the commands above. Then, update the expected compiler list in [`app/test/App/CLI/PursVersions.purs`](./app/test/App/CLI/PursVersions.purs). Once done, verify with `nix flake check`.
+Update the expected compiler list in [`app/test/App/CLI/PursVersions.purs`](./app/test/App/CLI/PursVersions.purs), then verify with `nix flake check`. The workspace compiler is pinned separately in [`nix/iris.nix`](./nix/iris.nix).
 
 Deploying the updated server is normally enough to start the registry-wide compiler matrix rollout. On server startup, the job executor checks whether the newest compiler known to `purs-versions` is missing from the latest `prelude` metadata; if so, it enqueues matrix jobs for packages without dependencies, and those jobs cascade through the rest of the registry.
 
@@ -179,7 +179,7 @@ In practice this means:
 The usual PureScript testing workflow applies in the registry — from within a Nix shell, you can execute all tests:
 
 ```sh
-spago test
+iris test
 ```
 
 There are also a number of checks run by the Nix flake for non-PureScript code, such as verifying Dhall types. Run them:
@@ -190,7 +190,13 @@ nix flake check -L
 
 ### Solver Benchmarks
 
-Run the local Minibench workloads with `spago run -p registry-scripts -m Registry.Scripts.BenchSolver -- --samples 40 > before.json`.
+Build the whole workspace first. With `-p registry-scripts`, this Iris release includes tests from other workspace packages without their test dependencies.
+
+```sh
+iris build
+node --input-type=module -e 'import { main } from "./output/Registry.Scripts.BenchSolver/index.js"; main()' bench-solver --samples 40 > before.json
+```
+
 Use `--baseline before.json` to check identical resolutions and diagnostics, and `--case NAME` to filter workloads.
 Optional `--snapshot PATH` adds registry cases; its JSON contains `manifests` (manifest array), `metadata` (package-name map), and `compilers` (nonempty version array).
 Reports contain mean, standard deviation, minimum, and maximum in nanoseconds; input preparation and validation are untimed.
@@ -204,7 +210,7 @@ Each PureScript workspace has a `test` directory containing tests written with `
 
 In general we prefer that tests are self-contained in PureScript. For example, if you need to decode some JSON data, prefer to write that data in a PureScript string and decode the string rather than read a JSON file from disk. If a function must read from disk, prefer to generate test data and write it to a `tmp` directory rather than commit test files to the repository.
 
-However, in the rare case where you do need to store test data in the repository, you can do so in the `fixtures` directory. For example, see the [`lib` fixtures](./lib/fixtures/) or the [`app` fixtures](./app/fixtures/). (These are only for tests, but they're kept outside the `test` directory so that Spago doesn't try to compile PureScript code found in the fixtures when running `spago test`.)
+If you need to store test data in the repository, use the `fixtures` directory. See the [`lib` fixtures](./lib/fixtures/) or the [`app` fixtures](./app/fixtures/). Keep them outside `test` so `iris test` doesn't compile PureScript files in the fixtures.
 
 ### Mock Tests
 
@@ -298,7 +304,7 @@ For iterative development with live rebuild and a local dev server:
 npm run dashboard:dev
 ```
 
-This starts esbuild in watch mode: it serves the dashboard at `http://localhost:8000` and automatically rebuilds `app.js` when PureScript source files change (after running `spago build`).
+This builds the dashboard and starts esbuild at `http://localhost:8000`. Run `iris watch` in another terminal to recompile PureScript edits. esbuild watches the generated JavaScript and rebuilds `app.js`.
 
 The API base URL is hardcoded in `dashboard/src/Dashboard/API.purs` (`defaultConfig`) to the production registry URL. The server includes CORS headers with `Access-Control-Allow-Origin: *`, so cross-origin requests from the dashboard work without any additional configuration.
 

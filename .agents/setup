@@ -49,6 +49,6 @@ echo "Installing locked npm dependencies..."
 time npm ci --omit=optional --no-audit --no-fund
 
 echo "Building the PureScript workspace..."
-time spago build
+time iris build
 
 echo "Orb setup complete."

@@ -29,10 +29,10 @@ else
         import { createServer } from "node:http";
         import { report } from "./output/Registry.App.Server.Healthcheck/index.js";
         import { runAff_ } from "./output/Effect.Aff/index.js";
-        import { Left, Right } from "./output/Data.Either/index.js";
+        import { Left, Right, either } from "./output/Data.Either/index.js";
 
         const execute = aff => new Promise((resolve, reject) =>
-          runAff_(result => () => result instanceof Left ? reject(result.value0) : resolve(result.value0))(aff)());
+          runAff_(result => () => either(reject)(resolve)(result))(aff)());
         async function main() {
           let received, hang = false;
           const server = createServer(async (req, res) => {
@@ -44,14 +44,14 @@ else
           await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
           const url = `http://127.0.0.1:''${server.address().port}/check`;
           try {
-            await execute(report(url)(new Left("Executor paused after repeated job resets")));
+            await execute(report(url)(Left("Executor paused after repeated job resets")));
             assert.equal(received.method, "POST");
             assert.equal(received.url, "/check/fail");
             assert.match(received.body, /paused after repeated job resets/);
             hang = true;
             // The outer deadline makes a broken timeout fail rather than hang CI.
             await assert.rejects(Promise.race([
-              execute(report(url)(new Right(undefined))),
+              execute(report(url)(Right(undefined))),
               new Promise((_, reject) => setTimeout(() => reject(new Error("outer deadline")), 15000).unref())
             ]), /timed out/);
             console.log("Healthchecks reporting tests passed");

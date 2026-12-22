@@ -13,29 +13,29 @@ We use Nix with direnv. Expect to be in a Nix shell automatically, but if you ar
 nix develop
 ```
 
-Orb setup configures interactive terminals to load `.envrc` automatically, so bare commands such as `spago build` work there. Amp's non-login command shells do not load `.envrc`; in those shells, prefix commands that need the development environment with `direnv exec .`, for example:
+Orb setup configures interactive terminals to load `.envrc` automatically, so bare commands such as `iris build` work there. Amp's non-login command shells do not load `.envrc`; in those shells, prefix commands that need the development environment with `direnv exec .`, for example:
 
 ```sh
-direnv exec . spago build
-direnv exec . spago test
+direnv exec . iris build
+direnv exec . iris test
 ```
 
 ### Nix Quirks
 
-- If Nix tries to fetch from git during a build and fails, then most likely `spago.yaml` files have been changed but the lockfiles were not updated. Update them with `spago build`.
+- If Nix tries to fetch from git during a build and fails, check whether `spago.yaml` changed without a corresponding `spago.lock` update. Run `iris build` to refresh it via Spago.
 - If a Nix build appears to be stale, then most likely files were modified but not tracked by Git. Nix flakes only consider Git-tracked files. Add modified files with `git add` and retry.
 
 ### Build & Test Commands
 
-The registry is implemented in PureScript. Use spago to build it.
+Use Iris to build the Registry. Keep `purs` for checking published packages against supported compiler versions.
 
 ```sh
-spago build  # Build all PureScript code
+iris build  # Build all PureScript code
 ```
 
 The registry contains unit tests, end-to-end tests, and nix flake checks.
 
-- Run unit tests when you complete a change with `spago test` or `spago test -p <package-name>`.
+- Run unit tests when you complete a change with `iris test` or `iris test -p <package-name>`.
 - Run end-to-end tests when working on the registry server in `app`. 
 - On Linux systems you can run all flake checks (the tests run in CI) using `nix flake check -L`.
 
