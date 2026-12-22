@@ -692,48 +692,21 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
         , "```"
         ]
 
-  -- Metadata, an indexed manifest, and Pursuit docs together form a complete
-  -- prior publication. Metadata without a manifest is incomplete and must
-  -- continue so the missing registry-index state can be repaired.
-  existingPursuitUrl <- case existingPublishedVersion, existingManifest of
-    Just _, Just _ -> do
-      published <- Pursuit.getPublishedVersions receivedManifest.name
-      pure $ Map.lookup receivedManifest.version published
-    _, _ -> pure Nothing
-
-  -- Resolve compiler and resolutions. If compiler was not provided,
-  -- discover a compatible compiler based on dependencies.
-  { compiler, resolutions: validatedResolutions, buildPlan } <- case existingPursuitUrl, existingPublishedVersion of
-    -- A complete prior publication has already had its build plan validated.
-    -- Reuse its recorded compiler so idempotent requests cannot fail because
-    -- today's solver state differs from the state at publication time.
-    Just _, Just info -> pure
-      { compiler: NonEmptyArray.head info.compilers
-      , resolutions: Map.empty
-      , buildPlan: pure Map.empty
-      }
-    _, _ -> do
-      Log.info "Verifying the package build plan..."
-      resolveCompilerAndDeps (Manifest receivedManifest) payload.compiler payload.resolutions
-  Log.info $ "Using compiler " <> Version.print compiler
-
-  -- Validate PureScript module names now that we know the compiler.
-  -- language-cst-parser only supports syntax back to 0.15.0, so we skip for older compilers.
-  when (isNothing existingPursuitUrl) do
-    Iris.fromAff (Operation.Validation.validatePursModules srcPursFiles) >>= case _ of
-      Left formattedError | compiler < Purs.minLanguageCSTParser -> do
-        Log.debug $ "Package failed to parse in validatePursModules: " <> formattedError
-        Log.debug $ "Skipping check because package is published with a pre-0.15.0 compiler (" <> Version.print compiler <> ")."
-      Left formattedError ->
-        Eff.fail $ Array.fold
-          [ "This package has either malformed or disallowed PureScript module names "
-          , "in its source: "
-          , formattedError
-          ]
-      Right _ ->
-        Log.debug "Package contains well-formed .purs files in its src directory."
-
   let
+    prepareBuild = do
+      Log.info "Verifying the package build plan..."
+      plan@{ compiler } <- resolveCompilerAndDeps (Manifest receivedManifest) payload.compiler payload.resolutions
+      Log.info $ "Using compiler " <> Version.print compiler
+      -- language-cst-parser only supports syntax back to 0.15.0.
+      Iris.fromAff (Operation.Validation.validatePursModules srcPursFiles) >>= case _ of
+        Left formattedError | compiler < Purs.minLanguageCSTParser -> do
+          Log.debug $ "Package failed to parse in validatePursModules: " <> formattedError
+          Log.debug $ "Skipping check because package is published with a pre-0.15.0 compiler (" <> Version.print compiler <> ")."
+        Left formattedError ->
+          Eff.fail $ "This package has either malformed or disallowed PureScript module names in its source: " <> formattedError
+        Right _ -> Log.debug "Package contains well-formed .purs files in its src directory."
+      pure plan
+
     reconcileExistingPublication info = do
       let storedPackageDirname = PackageName.print receivedManifest.name <> "-" <> Version.print receivedManifest.version
       let storedTarballPath = Path.concat [ tmp, "stored-" <> storedPackageDirname <> ".tar.gz" ]
@@ -749,46 +722,18 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
       -- them. A failed push can leave a local commit ahead of its remote; the
       -- idempotent write will then retry that push instead of treating local
       -- state as a completed publication.
-      Registry.writeMetadata receivedManifest.name (Metadata metadata)
+      -- Replaying an older version must not restore its former owners.
+      Registry.writeMetadata receivedManifest.name (Metadata existingMetadata)
       Registry.writeManifest (Manifest receivedManifest)
       Log.notice "Verified the existing package tarball and reconciled its registry metadata and manifest."
 
-    matrix = { compiler, dependencies: receivedManifest.dependencies, version: receivedManifest.version }
-    duplicate = case submission of
-      NewSubmission -> { disposition: AlreadyPublished, matrix: Nothing }
-      Interrupted -> { disposition: AlreadyPublished, matrix: Just matrix }
-    reconciledResult =
-      if isNothing existingManifest then
-        { disposition: Published, matrix: Just matrix }
-      else
-        duplicate
+    matrix compiler = { compiler, dependencies: receivedManifest.dependencies, version: receivedManifest.version }
 
-  case existingPublishedVersion of
-    Just _ | Just url <- existingPursuitUrl -> do
-      Log.notice $ Array.fold
-        [ "This version is already fully published in registry storage, metadata, the manifest index, and Pursuit: "
-        , url
-        ]
-      pure duplicate
-
-    -- If metadata already contains this version, first reconcile storage and
-    -- both Git repositories, then retry any missing Pursuit documentation.
-    Just info | compiler < Purs.minPursuitPublish -> do
-      reconcileExistingPublication info
-      Log.notice $ Array.fold
-        [ "This version has already been published to the registry, but the docs have not been "
-        , "uploaded to Pursuit. Unfortunately, it is not possible to publish to Pursuit via the "
-        , "registry using compiler versions prior to " <> Version.print Purs.minPursuitPublish
-        , ". Please try with a later compiler."
-        ]
-      pure reconciledResult
-
-    Just info -> do
-      reconcileExistingPublication info
-      Log.notice $ Array.fold
-        [ "This version has already been published to the registry, but the docs have not been "
-        , "uploaded to Pursuit. Retrying Pursuit publishing..."
-        ]
+    retryDocs = do
+      Log.notice "The package is published but its documentation is missing. Retrying Pursuit publishing..."
+      { compiler, resolutions, buildPlan } <- prepareBuild
+      when (compiler < Purs.minPursuitPublish) do
+        Eff.fail $ "Documentation requires compiler " <> Version.print Purs.minPursuitPublish <> " or later."
       let installedResolutions = Path.concat [ tmp, ".registry" ]
       buildPlan >>= flip MatrixBuilder.installBuildPlan installedResolutions
       compilationResult <- Purs.compile
@@ -812,13 +757,34 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
             case indexedManifest of
               Nothing -> Eff.fail "Version was previously published, but we could not find a purs.json file in the package source, and no existing manifest was found in the registry."
               Just existing -> Iris.fromAff $ writeJsonFile Manifest.codec packagePursJson existing
-          publishToPursuit { source: downloadedPackage, compiler, resolutions: validatedResolutions, installedResolutions }
+          publishToPursuit { source: downloadedPackage, compiler, resolutions, installedResolutions }
           Log.notice "Successfully uploaded package docs to Pursuit! 🎉 🚀"
-          pure reconciledResult
+
+  case existingPublishedVersion of
+    Just info -> do
+      -- A documentation outage must neither mask a failed Git write nor
+      -- prevent scheduling with the compiler that verified the tarball.
+      docs <- Eff.attempt $ case existingManifest of
+        Nothing -> pure Nothing
+        Just _ -> Map.lookup receivedManifest.version <$> Pursuit.getPublishedVersions receivedManifest.name
+      case docs of
+        Right (Just url) -> Log.notice $ "This version is already fully published: " <> url
+        Left err -> do
+          reconcileExistingPublication info
+          Log.notice $ "Could not check Pursuit documentation: " <> err
+        Right Nothing -> do
+          reconcileExistingPublication info
+          Eff.catch retryDocs \err -> Log.notice $ "Failed to publish package docs to Pursuit: " <> err
+      let recorded = matrix (NonEmptyArray.head info.compilers)
+      pure case existingManifest, submission of
+        Nothing, _ -> { disposition: Published, matrix: Just recorded }
+        Just _, Interrupted -> { disposition: AlreadyPublished, matrix: Just recorded }
+        Just _, NewSubmission -> { disposition: AlreadyPublished, matrix: Nothing }
 
     -- In this case the package version has not been published, so we proceed
     -- with ordinary publishing.
     Nothing -> do
+      { compiler, resolutions: validatedResolutions, buildPlan } <- prepareBuild
       Log.notice "Verifying unused and/or missing dependencies..."
 
       -- First we install the resolutions and call 'purs graph' to adjust the
@@ -1020,7 +986,7 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
           , "). If you want to publish documentation, please try again with a later compiler."
           ]
 
-      pure { disposition: Published, matrix: Just matrix }
+      pure { disposition: Published, matrix: Just (matrix compiler) }
 
 validateResolutions :: forall s. Manifest -> Map PackageName Version -> Eff s String Unit
 validateResolutions manifest resolutions = do

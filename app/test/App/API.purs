@@ -182,6 +182,32 @@ spec = do
         void $ API.publish env.dhallTypes (supplied "6.0.1")
         assertPublicationState effectName effectVersion { storage: true, metadata: true, manifest: true }
 
+    Spec.it "keeps the recorded matrix plan when Pursuit lookup or upload fails on recovery" \env -> do
+      Test.Eff.runPublishMock env do
+        { matrix } <- API.publish env.dhallTypes effectPublishArgs
+        attempted <- Eff.liftEffect $ Ref.new false
+        let
+          owners = Just $ NonEmptyArray.singleton $ API.getPacchettiBotti "new-owner"
+          changeOwners (Metadata metadata) = Just $ Metadata metadata { owners = owners }
+          unavailable = Pursuit.Pursuit
+            { getPublishedVersions: \_ -> Eff.fail "Pursuit unavailable"
+            , publish: \_ -> Eff.liftEffect $ Ref.write true attempted
+            }
+          rejected = Pursuit.Pursuit
+            { getPublishedVersions: \_ -> pure Map.empty
+            , publish: \_ -> Eff.liftEffect (Ref.write true attempted) *> Eff.fail "Upload failed"
+            }
+          check pursuit = do
+            result <- Eff.local (const pursuit) $ API.resumePublish env.dhallTypes effectPublishArgs
+            unless (isJust matrix && result.matrix == matrix) $ Eff.fail "Lost the original matrix plan"
+            current <- Registry.readMetadata effectName
+            unless ((current >>= un Metadata >>> _.owners) == owners) $ Eff.fail "Restored outdated owners"
+        Eff.liftEffect $ Ref.modify_ (Map.update changeOwners effectName) env.metadata
+        check unavailable
+        whenM (Eff.liftEffect $ Ref.read attempted) $ Eff.fail "Uploaded without confirming docs were missing"
+        check rejected
+        unlessM (Eff.liftEffect $ Ref.read attempted) $ Eff.fail "Did not retry missing documentation"
+
     Spec.it "rechecks changed source under the same ref and version" \env -> do
       Test.Eff.runPublishMock env do
         void $ API.publish env.dhallTypes effectPublishArgs
