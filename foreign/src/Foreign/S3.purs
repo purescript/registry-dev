@@ -6,6 +6,7 @@ module Registry.Foreign.S3
   , connect
   , deleteAllObjects
   , deleteObject
+  , isTransientError
   , listObjects
   , objectExists
   , putObject
@@ -19,6 +20,7 @@ import Data.JSDate (JSDate)
 import Data.Traversable (for)
 import Effect.Aff.Class (class MonadAff, liftAff)
 import Effect.Class (class MonadEffect, liftEffect)
+import Effect.Exception (Error)
 import Effect.Uncurried (EffectFn2, EffectFn3, runEffectFn2, runEffectFn3)
 import JS.Fetch.AbortController (AbortSignal)
 import Node.Buffer (Buffer)
@@ -96,6 +98,8 @@ type JSObjectParams =
   }
 
 type ObjectParams = { key :: String }
+
+foreign import isTransientError :: Error -> Boolean
 
 foreign import objectExistsImpl :: EffectFn3 S3 JSObjectParams AbortSignal (Promise Boolean)
 

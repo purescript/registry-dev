@@ -177,6 +177,9 @@ const _selectJob = (db, { table, jobId, packageName, packageVersion }) => {
       query += ` AND job.packageVersion = ?`;
       params.push(packageVersion);
     }
+    if (table === UNPUBLISH_JOBS_TABLE) {
+      query += ` AND (info.finishedAt IS NULL OR info.success = 1)`;
+    }
   } else {
     query += ` WHERE info.finishedAt IS NULL AND info.startedAt IS NULL`;
   }

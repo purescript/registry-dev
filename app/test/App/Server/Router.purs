@@ -54,6 +54,28 @@ spec = do
         Left { status: 400, body } -> body `Assert.shouldSatisfy` String.contains (String.Pattern reason)
         _ -> Assert.fail "Expected the publish request to fail with HTTP 400"
 
+  Spec.it "allows a failed unpublish to retry but reuses active and successful jobs" $ withDatabaseAff \db -> do
+    let
+      body = """{"payload":"{\"name\":\"test\",\"version\":\"1.0.0\",\"reason\":\"test\"}","signature":"ab"}"""
+      submit = map (map _.status) $ Iris.toAff $ Eff.provide (Db.live db & (mempty :: Log)) $ Router.runHandler (request Post Unpublish body)
+      next = liftEffect (SQLite.selectNextUnpublishJob db) >>= case _ of
+        Right (Just job) -> pure job.jobId
+        _ -> liftEffect $ Exception.throw "Expected a pending unpublish"
+      finish jobId success = liftEffect do
+        finishedAt <- nowUTC
+        SQLite.finishJob db { jobId, finishedAt, success, disposition: Nothing, error: Nothing }
+    submit >>= Assert.shouldEqual (Right 201)
+    first <- next
+    submit >>= Assert.shouldEqual (Right 200)
+    finish first false
+    submit >>= Assert.shouldEqual (Right 201)
+    retry <- next
+    retry `Assert.shouldSatisfy` (_ /= first)
+    finish retry true
+    submit >>= Assert.shouldEqual (Right 200)
+    liftEffect (SQLite.selectJob db { jobId: first, level: Nothing, since: bottom, until: top, order: V1.ASC }) >>= \result ->
+      map (map (V1.jobInfo >>> _.success)) result.job `Assert.shouldEqual` Right (Just false)
+
   Spec.it "logs corrupt stored payloads but does not return them on duplicate checks or job lookup" $ withDatabaseAff \db -> do
     errors <- liftEffect $ Ref.new []
     let

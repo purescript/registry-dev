@@ -28,11 +28,21 @@ spec = do
     check [ 404 ] [ "HEAD" ] true
   Spec.it "deletes a present key once" do
     check [ 200, 204 ] [ "HEAD", "DELETE" ] true
+  Spec.it "retries a transient initial HEAD before deleting" do
+    for_ [ 503, 0 ] \failure ->
+      check [ failure, 200, 204 ] [ "HEAD", "HEAD", "DELETE" ] true
   Spec.it "reconciles a lost DELETE reply only on confirmed absence" do
     check [ 200, 0, 404 ] [ "HEAD", "DELETE", "HEAD" ] true
     check [ 200, 0, 200 ] [ "HEAD", "DELETE", "HEAD" ] false
-  Spec.it "does not mistake denied or failed reads for absence" do
-    for_ [ 403, 500, 0 ] \failure -> do
+  Spec.it "retries only the confirmation HEAD after a lost DELETE reply" do
+    for_ [ 503, 0 ] \failure ->
+      check [ 200, 0, failure, 404 ] [ "HEAD", "DELETE", "HEAD", "HEAD" ] true
+  Spec.it "keeps the cache when HEAD retries are exhausted" do
+    for_ [ 500, 0 ] \failure -> do
+      check [ failure, failure, failure ] [ "HEAD", "HEAD", "HEAD" ] false
+      check [ 200, 0, failure, failure, failure ] [ "HEAD", "DELETE", "HEAD", "HEAD", "HEAD" ] false
+  Spec.it "does not retry denied HEAD requests or mistake them for absence" do
+    for_ [ 401, 403 ] \failure -> do
       check [ failure ] [ "HEAD" ] false
       check [ 200, 0, failure ] [ "HEAD", "DELETE", "HEAD" ] false
   where

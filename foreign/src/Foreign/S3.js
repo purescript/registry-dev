@@ -28,6 +28,13 @@ export const listObjectsImpl = async (s3, params, abortSignal) => {
 export const putObjectImpl = (s3, params, abortSignal) =>
   s3.send(new PutObjectCommand(params), { abortSignal });
 
+export const isTransientError = (error) => {
+  const status = error.$metadata?.httpStatusCode;
+  if (status != null) return status === 408 || status === 429 || (status >= 500 && status < 600);
+  return ["TimeoutError", "RequestTimeout", "RequestTimeoutException"].includes(error.name) ||
+    ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"].includes(error.code);
+};
+
 export const objectExistsImpl = async (s3, params, abortSignal) => {
   try {
     await s3.send(new HeadObjectCommand(params), { abortSignal });

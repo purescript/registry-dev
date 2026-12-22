@@ -173,8 +173,10 @@ live { s3: key, cache: dir, s3ApiUrl, s3BucketUrl } = do
           params = { key: packagePath }
           describe Retry.TimedOut = "request timed out"
           describe (Retry.Rejected err) = Aff.message err
+          retryable _ Retry.TimedOut = true
+          retryable attempt (Retry.Rejected err) = attempt < 3 && S3.isTransientError err
           exists = Eff.mapError (append ("Could not check S3 object " <> packagePath <> ": ") <<< describe) $
-            Retry.once (Milliseconds 5_000.0) (Iris.tryAff (S3.objectExists s3 params))
+            Retry.run (Milliseconds 5_000.0) retryable (Iris.tryAff (S3.objectExists s3 params))
         -- The previous attempt may have deleted the object but lost the reply.
         -- Check the key itself, since a package listing can be truncated.
         whenM exists do
