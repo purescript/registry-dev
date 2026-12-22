@@ -2,15 +2,4 @@ workspace:
   packageSet:
     registry: 87.0.0
   extraPackages:
-    # Remove once rowtype-yoga/purescript-literals#15 reaches the package set.
-    literals:
-      git: https://github.com/iko-soy/purescript-literals.git
-      ref: 6875fb28026595cfb780318305a77e79b098bb01
-      dependencies:
-        - integers
-        - maybe
-        - numbers
-        - partial
-        - prelude
-        - typelevel-prelude
-        - unsafe-coerce
+    literals: 1.0.3

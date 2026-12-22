@@ -1005,19 +1005,7 @@
       }
     },
     "extra_packages": {
-      "literals": {
-        "git": "https://github.com/iko-soy/purescript-literals.git",
-        "ref": "6875fb28026595cfb780318305a77e79b098bb01",
-        "dependencies": [
-          "integers",
-          "maybe",
-          "numbers",
-          "partial",
-          "prelude",
-          "typelevel-prelude",
-          "unsafe-coerce"
-        ]
-      }
+      "literals": "1.0.3"
     }
   },
   "packages": {
@@ -2090,9 +2078,9 @@
       ]
     },
     "literals": {
-      "type": "git",
-      "url": "https://github.com/iko-soy/purescript-literals.git",
-      "rev": "6875fb28026595cfb780318305a77e79b098bb01",
+      "type": "registry",
+      "version": "1.0.3",
+      "integrity": "sha256-btSe5RPgutdwqW0Zfua4AecqwQHXJtQXee+w3vhCSGE=",
       "dependencies": [
         "integers",
         "maybe",
