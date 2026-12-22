@@ -16,6 +16,7 @@ import Data.Array as Array
 import Data.Int as Int
 import Data.Set as Set
 import Data.String as String
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Aff as Aff
 import Effect.Exception as Exception
 import Iris.Effect (class Has, None)
@@ -137,7 +138,7 @@ live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
         else do
           Log.debug $ "Uploading release to the bucket at path " <> packagePath
           let putParams = { key: packagePath, body: buffer, acl: S3.PublicRead }
-          Eff.attempt (Retry.once 30_000 (Iris.tryAff (S3.putObject s3 putParams))) >>= case _ of
+          Eff.attempt (Retry.once (Milliseconds 30_000.0) (Iris.tryAff (S3.putObject s3 putParams))) >>= case _ of
             Left Retry.TimedOut -> do
               Log.error "Failed to upload object to S3 because the process timed out."
               Eff.fail $ "Could not upload package " <> package <> " due to an error connecting to the storage backend."
@@ -158,7 +159,7 @@ live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
         if Array.elem packagePath published then do
           Log.debug $ "Deleting release from the bucket at path " <> packagePath
           let deleteParams = { key: packagePath }
-          Eff.attempt (Retry.once 30_000 (Iris.tryAff (S3.deleteObject s3 deleteParams))) >>= case _ of
+          Eff.attempt (Retry.once (Milliseconds 30_000.0) (Iris.tryAff (S3.deleteObject s3 deleteParams))) >>= case _ of
             Left Retry.TimedOut -> do
               Log.error $ "Timed out when attempting to delete the release of " <> package <> " from S3 at the path " <> packagePath
               Eff.fail $ "Could not delete " <> package <> " from the storage backend."
@@ -255,5 +256,5 @@ withRetryListObjects s3 name = do
     retryable attempt _ = attempt < 3
     describe Retry.TimedOut = "Failed to list S3 objects for " <> package <> " because the process timed out."
     describe (Retry.Rejected err) = "Failed to list S3 objects for " <> package <> " because of an exception: " <> Aff.message err
-  objects <- Eff.mapError describe $ Retry.run 5_000 retryable $ Iris.tryAff (S3.listObjects s3 { prefix: package <> "/" })
+  objects <- Eff.mapError describe $ Retry.run (Milliseconds 5_000.0) retryable $ Iris.tryAff (S3.listObjects s3 { prefix: package <> "/" })
   pure $ map _.key objects

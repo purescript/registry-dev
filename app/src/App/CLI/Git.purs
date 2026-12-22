@@ -6,6 +6,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.String as String
 import Data.String.CodeUnits as CodeUnits
+import Data.Time.Duration (Milliseconds(..))
 import Iris.Effect (class Has)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
@@ -98,12 +99,14 @@ gitCLI args cwd = do
     Normally 0 -> Right (String.trim result.stdout)
     _ -> Left (result.stdout <> result.stderr)
 
+data RepoAccessibility = RepoAccessible | RepoNotFound
+
 -- A definitive 404 is a successful check. Only transport failures need a retry.
-gitRepoIsAccessible :: forall s. String -> Eff s String Boolean
-gitRepoIsAccessible url = Eff.mapError describe $ Retry.run 60_000 (\_ _ -> true) do
+gitRepoIsAccessible :: forall s. String -> Eff s String RepoAccessibility
+gitRepoIsAccessible url = Eff.mapError describe $ Retry.run (Milliseconds 60_000.0) (\_ _ -> true) do
   Iris.fromAff (gitCLI [ "ls-remote", "--exit-code", url ] Nothing) >>= case _ of
-    Right _ -> pure true
-    Left err | isRepoNotFoundError err -> pure false
+    Right _ -> pure RepoAccessible
+    Left err | isRepoNotFoundError err -> pure RepoNotFound
     Left err -> Eff.fail err
   where
   describe Retry.TimedOut = "Timed out checking repository accessibility"
@@ -117,7 +120,7 @@ withGit cwd args onError = Iris.fromAff (gitCLI args (Just cwd)) >>= case _ of
 -- | Like withGit, but retries on transient network errors.
 withGitRetry :: forall s. FilePath -> Array String -> (String -> String) -> Eff s String String
 withGitRetry cwd args onError = Eff.mapError (onError <<< describe) $
-  Retry.run 30_000 retryable (withGit cwd args identity)
+  Retry.run (Milliseconds 30_000.0) retryable (withGit cwd args identity)
   where
   retryable _ Retry.TimedOut = true
   retryable _ (Retry.Rejected err) = isTransientGitError err
@@ -310,7 +313,7 @@ gitPush { address, committer } cwd = do
       let
         describe Retry.TimedOut = "Git push timed out; check the remote before retrying."
         describe (Retry.Rejected error) = "Failed to push to " <> address.owner <> "/" <> address.repo <> " from " <> status.branch <> inRepoErr error
-      _ <- Eff.mapError describe $ Retry.once 30_000 (withGit cwd [ "push", authOrigin ] identity)
+      _ <- Eff.mapError describe $ Retry.once (Milliseconds 30_000.0) (withGit cwd [ "push", authOrigin ] identity)
 
       pure Changed
 

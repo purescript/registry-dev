@@ -2,6 +2,7 @@ module Test.Registry.App.Iris.Retry (spec) where
 
 import Registry.App.Prelude
 
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Aff as Aff
 import Effect.Exception as Exception
 import Effect.Ref as Ref
@@ -26,7 +27,7 @@ spec = do
       attempt = Eff.finally (Time.sleep 5 *> record "released") do
         record "started"
         Time.sleep 60_000
-    result <- Iris.toAff $ Time.timeout 5_000 $ Eff.attempt $ Retry.run 25 (\_ _ -> true) attempt
+    result <- Iris.toAff $ Time.timeout 5_000 $ Eff.attempt $ Retry.run (Milliseconds 25.0) (\_ _ -> true) attempt
     Assert.shouldEqualRight (Just (Left Retry.TimedOut)) result
     liftEffect (Ref.read events) >>= Assert.shouldEqual
       [ "started", "released", "started", "released", "started", "released", "started", "released" ]
@@ -41,7 +42,7 @@ spec = do
       attempt = do
         n <- Eff.liftEffect $ Ref.modify (_ + 1) count
         Eff.fail (if n == 1 then 503 else 404)
-    result <- Iris.toAff $ Retry.run 500 retryable attempt
+    result <- Iris.toAff $ Retry.run (Milliseconds 500.0) retryable attempt
     result `Assert.shouldEqual` Left (Retry.Rejected 404)
     liftEffect (Ref.read count) >>= Assert.shouldEqual 2
 
@@ -49,7 +50,7 @@ spec = do
     count <- liftEffect $ Ref.new 0
     let
       run :: Eff None String Unit -> Eff None (Retry.Failure String) Unit
-      run action = Retry.run 10_000 (\_ _ -> true) do
+      run action = Retry.run (Milliseconds 10_000.0) (\_ _ -> true) do
         Eff.liftEffect $ Ref.modify_ (_ + 1) count
         action
     defect <- Aff.attempt $ Iris.toAff $ run $ Eff.liftEffect $ Exception.throw "defect"

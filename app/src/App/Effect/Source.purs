@@ -6,6 +6,7 @@ import Registry.App.Prelude
 import Data.Array as Array
 import Data.DateTime (DateTime)
 import Data.String as String
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Aff as Aff
 import Effect.Now as Now
 import Iris.Effect (class Has, type (&), None)
@@ -87,8 +88,8 @@ live = do
 
             Log.debug $ "Verifying repository is accessible: " <> cloneUrl
             Eff.attempt (Git.gitRepoIsAccessible cloneUrl) >>= case _ of
-              Right true -> pure unit
-              Right false -> do
+              Right Git.RepoAccessible -> pure unit
+              Right Git.RepoNotFound -> do
                 Log.error $ "Repository " <> owner <> "/" <> repo <> " does not exist or is private."
                 Eff.fail $ InaccessibleRepo { owner, repo }
               Left err -> do
@@ -121,7 +122,7 @@ live = do
               cleanup _ _ = pure unit
               retryable _ Retry.TimedOut = true
               retryable _ _ = false
-              clonePackageAtTag = Retry.run 15_000 retryable $
+              clonePackageAtTag = Retry.run (Milliseconds 15_000.0) retryable $
                 Eff.bracketExit (pure unit) cleanup \_ ->
                   Iris.fromAff (Git.gitCLI cloneArgs Nothing) >>= either Eff.fail pure
 

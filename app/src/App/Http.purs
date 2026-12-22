@@ -2,6 +2,8 @@ module Registry.App.Http (Response, download, getText, post, send) where
 
 import Registry.App.Prelude
 
+import Data.HTTP.Method (Method(..))
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Exception (Error)
 import Effect.Exception as Exception
 import Effect.Uncurried as Uncurried
@@ -17,6 +19,7 @@ import JS.Fetch.Request as Request
 import JS.Fetch.Response as Response
 import Node.Buffer as Buffer
 import Promise.Aff as Promise
+import Record as Record
 import Registry.App.Iris.Aff as Iris
 import Registry.App.Iris.Retry as Retry
 import Registry.Foreign.Abort as Abort
@@ -40,7 +43,8 @@ send makeRequest = request makeRequest \response -> do
 -- Request.new does not expose redirect. Reject 307/308 instead of resending a write.
 post :: forall s a. ToRequestBody a => URL -> Headers -> a -> Eff s Error Response
 post url headers body = send $ Uncurried.runEffectFn2 Request._unsafeNew url
-  { method: "POST", headers, body: Body.toRequestBody body, redirect: "error" }
+  $ Record.insert (Proxy :: Proxy "redirect") "error"
+  $ Request.convert { method: POST, headers, body: Body.toRequestBody body }
 
 download :: forall s. URL -> Eff s String Buffer
 download url = get url Headers.empty \response -> do
@@ -53,7 +57,7 @@ getText url headers = get url headers (Promise.toAffE <<< Response.text)
 data RequestError = Network Error | Status Int String
 
 get :: forall s a. URL -> Headers -> (Response.Response -> Aff a) -> Eff s String a
-get url headers readBody = Eff.mapError describe $ Retry.run 5_000 retryable do
+get url headers readBody = Eff.mapError describe $ Retry.run (Milliseconds 5_000.0) retryable do
   result <- Eff.mapError Network $ request (Request.new url { headers }) \response -> do
     let status = Response.status response
     if status >= 400 then Left <<< Status status <$> Promise.toAffE (Response.text response)

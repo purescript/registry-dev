@@ -8,6 +8,7 @@ import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Map as Map
 import Data.Profunctor as Profunctor
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Exception as Exception
 import Iris.Effect (class Has, None)
 import Iris.Effect.Eff (Eff)
@@ -64,7 +65,7 @@ live (GitHubToken token) pursuitApiUrl = do
             , "Content-Encoding": "gzip"
             , "Authorization": "token " <> token
             }
-        { status, body } <- Eff.mapError describe $ Retry.once 30_000 $ Http.post (pursuitApiUrl <> "/packages") headers gzipped
+        { status, body } <- Eff.mapError describe $ Retry.once (Milliseconds 30_000.0) $ Http.post (pursuitApiUrl <> "/packages") headers gzipped
         unless (status == 201) do
           Log.error $ "Pursuit publishing failed with status " <> show status <> " and body\n" <> body
           Eff.fail $ "Expected to receive a 201 status from Pursuit, but received " <> show status <> " instead."

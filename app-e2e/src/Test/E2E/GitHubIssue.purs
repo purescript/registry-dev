@@ -10,6 +10,7 @@ import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Record as CJ.Record
 import Data.String as String
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Aff as Aff
 import JSON as JSON
 import Node.FS.Aff as FS.Aff
@@ -112,7 +113,7 @@ runWorkflow eventJson = do
     result <- Iris.toAff do
       envResult <- GitHubIssue.initializeGitHub
       for_ envResult \env -> do
-        let testEnv = env { pollConfig = { intervalMs: 500 }, logVerbosity = Quiet }
+        let testEnv = env { pollConfig = { interval: Milliseconds 500.0 }, logVerbosity = Quiet }
         void $ GitHubIssue.runGitHubIssue testEnv
     either (Aff.throwError <<< Aff.error) pure result
 

@@ -8,6 +8,7 @@ import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Map as Map
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Ref as Ref
 import Iris.Effect.Eff as Eff
 import Iris.Effect.Environment as Environment
@@ -37,18 +38,28 @@ spec = do
       decode status body = JobClient.decodeSubmission { status, body }
       jobId = V1.JobId "abc"
       legacy = """{"jobId":"abc"}"""
-    decode 201 legacy `Assert.shouldEqual` Right { jobId, created: true, disposition: Nothing }
-    decode 200 legacy `Assert.shouldEqual` Right { jobId, created: false, disposition: Nothing }
+    decode 201 legacy `Assert.shouldEqual` Right { jobId, disposition: JobClient.CreatedJob }
+    decode 200 legacy `Assert.shouldEqual` Right { jobId, disposition: JobClient.LegacyDuplicate }
     decode 201 """{"jobId":"abc","disposition":"created"}"""
-      `Assert.shouldEqual` Right { jobId, created: true, disposition: Just V1.Created }
+      `Assert.shouldEqual` Right { jobId, disposition: JobClient.CreatedJob }
     decode 200 """{"jobId":"abc","disposition":"duplicate-active"}"""
-      `Assert.shouldEqual` Right { jobId, created: false, disposition: Just V1.DuplicateActive }
+      `Assert.shouldEqual` Right { jobId, disposition: JobClient.DuplicateActive }
     decode 200 """{"jobId":"abc","disposition":"already-published"}"""
-      `Assert.shouldEqual` Right { jobId, created: false, disposition: Just V1.AlreadyPublishedSubmission }
+      `Assert.shouldEqual` Right { jobId, disposition: JobClient.AlreadyPublished }
     decode 503 legacy `Assert.shouldEqual` Left (JobClient.HttpError 503 legacy)
     case decode 201 "{}" of
       Left (JobClient.DecodeError "response" _) -> pure unit
       _ -> Assert.fail "Expected a missing job ID to fail decoding"
+
+  Spec.it "rejects publish dispositions that contradict the HTTP status" do
+    for_
+      [ { status: 200, body: """{"jobId":"abc","disposition":"created"}""" }
+      , { status: 201, body: """{"jobId":"abc","disposition":"duplicate-active"}""" }
+      , { status: 201, body: """{"jobId":"abc","disposition":"already-published"}""" }
+      ]
+      \response -> case JobClient.decodeSubmission response of
+        Left (JobClient.DecodeError "response" _) -> pure unit
+        _ -> Assert.fail $ "Expected a decoding error for " <> show response
 
   Spec.it "stops after five failed polls without replaying a failed status comment" do
     polls <- liftEffect $ Ref.new 0
@@ -64,7 +75,7 @@ spec = do
         , close: Eff.liftEffect $ Ref.modify_ (flip Array.snoc "close") writes
         }
     result <- Iris.toAff $ Eff.provide (Environment.singleton (Log.terminal Quiet)) $
-      GitHubIssue.pollAndReport issue { intervalMs: 0 } fetch
+      GitHubIssue.pollAndReport issue { interval: Milliseconds 0.0 } fetch
     Assert.shouldEqualRight false result
     liftEffect (Ref.read polls) >>= Assert.shouldEqual 5
     liftEffect (Ref.read writes) >>= Assert.shouldEqual [ "❌ Failed to poll job status after 5 consecutive errors" ]

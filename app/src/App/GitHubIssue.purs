@@ -15,7 +15,9 @@ import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.DateTime (DateTime)
+import Data.Int as Int
 import Data.String as String
+import Data.Time.Duration (Milliseconds(..))
 import Effect.Class.Console as Console
 import Effect.Exception as Exception
 import Iris.Effect (class Has, type (&), None)
@@ -97,20 +99,24 @@ runGitHubIssue env = do
       Right (Authenticated auth) ->
         JobClient.Authenticated <$> signPacchettiBottiIfTrustee signer auth
 
-    { jobId, created } <- Eff.mapError (append "Failed to submit job: " <<< JobClient.printError) $
+    { jobId, disposition } <- Eff.mapError (append "Failed to submit job: " <<< JobClient.printError) $
       JobClient.submitJob registryApiUrl submission
     let
       jobIdStr = unwrap jobId
       logsUrl = Constants.dashboardUrl <> "/#/jobs/" <> jobIdStr
       details = "`" <> jobIdStr <> "`\nLogs: " <> logsUrl
-    if created then do
-      Log.debug $ "Job created: " <> jobIdStr
-      report $ issue.comment ("Job started: " <> details)
-      pollAndReport issue env.pollConfig (JobClient.fetchJob registryApiUrl jobId)
-    else do
-      Log.debug $ "Duplicate job: " <> jobIdStr
-      report $ issue.comment ("Duplicate job: " <> details)
-      pure false
+      duplicate = do
+        Log.debug $ "Duplicate job: " <> jobIdStr
+        report $ issue.comment ("Duplicate job: " <> details)
+        pure false
+    case disposition of
+      JobClient.CreatedJob -> do
+        Log.debug $ "Job created: " <> jobIdStr
+        report $ issue.comment ("Job started: " <> details)
+        pollAndReport issue env.pollConfig (JobClient.fetchJob registryApiUrl jobId)
+      JobClient.DuplicateActive -> duplicate
+      JobClient.AlreadyPublished -> duplicate
+      JobClient.LegacyDuplicate -> duplicate
 
 -- | Poll a job until it completes, posting logs as GitHub comments.
 -- | Returns true if the job succeeded, false otherwise.
@@ -132,7 +138,7 @@ pollAndReport issue pollConfig fetchJob = go Nothing 0
         report $ issue.comment $ "❌ Failed to poll job status after " <> show maxConsecutiveErrors <> " consecutive errors"
         pure false
     | otherwise = do
-        Time.sleep pollConfig.intervalMs
+        Time.sleep (Int.floor $ unwrap pollConfig.interval)
         Eff.attempt (fetchJob lastTimestamp) >>= case _ of
           Left err -> do
             Log.error $ "Error polling job: " <> JobClient.printError err
@@ -167,13 +173,13 @@ pollAndReport issue pollConfig fetchJob = go Nothing 0
 
 -- | Configuration for polling job status
 type PollConfig =
-  { intervalMs :: Int
+  { interval :: Milliseconds
   }
 
 -- | Poll every five seconds until the server reports job completion.
 defaultPollConfig :: PollConfig
 defaultPollConfig =
-  { intervalMs: 5_000
+  { interval: Milliseconds 5_000.0
   }
 
 type GitHubEventEnv =

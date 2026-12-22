@@ -216,7 +216,7 @@ requestWithBackoff { octokit, githubApiUrl } githubRequest = do
     retryable _ (Retry.Rejected (APIError { statusCode })) = statusCode > 500
     retryable _ _ = false
     send = Iris.fromAff (Octokit.request octokit githubRequest) >>= either Eff.fail pure
-  Eff.catch (Retry.run 5_000 retryable send) case _ of
+  Eff.catch (Retry.run (Duration.Milliseconds 5_000.0) retryable send) case _ of
     Retry.TimedOut -> Eff.fail $ APIError { statusCode: 400, message: "Unable to reach GitHub servers." }
     Retry.Rejected err -> do
       Log.debug $ "Request failed with error: " <> Octokit.printGitHubError err
