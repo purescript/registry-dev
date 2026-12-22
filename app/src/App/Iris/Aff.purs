@@ -1,4 +1,4 @@
-module Registry.App.Iris.Aff (fromAff, toAff) where
+module Registry.App.Iris.Aff (fromAff, tryAff, toAff) where
 
 import Registry.App.Prelude
 
@@ -22,6 +22,10 @@ fromAff action = do
         pure (pure unit)
       either (Eff.liftEffect <<< Exception.throwException) pure stopped
   either (Eff.liftEffect <<< Exception.throwException) pure result
+
+-- Use only at library boundaries that report expected failures by throwing.
+tryAff :: forall s a. Aff a -> Eff s Aff.Error a
+tryAff action = fromAff (Aff.attempt action) >>= either Eff.fail pure
 
 toAff :: forall e a. Eff None e a -> Aff (Either e a)
 toAff action = Aff.makeAff \resume -> do

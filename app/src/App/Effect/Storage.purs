@@ -18,7 +18,6 @@ import Data.Set as Set
 import Data.String as String
 import Effect.Aff as Aff
 import Effect.Exception as Exception
-import Fetch.Retry as Fetch
 import Iris.Effect (class Has, None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
@@ -27,7 +26,9 @@ import Node.FS.Aff as FS.Aff
 import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
+import Registry.App.Http as Http
 import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Retry as Retry
 import Registry.Foreign.S3 as S3
 import Registry.PackageName as PackageName
 import Registry.Sha256 as Sha256
@@ -93,13 +94,11 @@ connectS3 :: forall s. Has Log s => S3.SpaceKey -> URL -> Eff s String S3.Space
 connectS3 key space = do
   let bucket = "purescript-registry"
   Log.debug $ "Connecting to the bucket " <> bucket <> " at space " <> space <> " with public key " <> key.key
-  Iris.fromAff (withRetryOnTimeout (Aff.attempt (S3.connect key space bucket))) >>= case _ of
-    Cancelled ->
-      Eff.fail "Timed out when attempting to connect to S3 storage backend."
-    Failed err -> do
+  Eff.liftEffect (Exception.try (S3.connect key space bucket)) >>= case _ of
+    Left err -> do
       Log.error $ "Failed to connect to S3 due to an exception: " <> Aff.message err
       Eff.fail "Could not connect to storage backend."
-    Succeeded connection -> do
+    Right connection -> do
       Log.debug "Connected to S3!"
       pure connection
 
@@ -138,14 +137,14 @@ live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
         else do
           Log.debug $ "Uploading release to the bucket at path " <> packagePath
           let putParams = { key: packagePath, body: buffer, acl: S3.PublicRead }
-          Iris.fromAff (withRetryOnTimeout (Aff.attempt (S3.putObject s3 putParams))) >>= case _ of
-            Cancelled -> do
+          Eff.attempt (Retry.once 30_000 (Iris.tryAff (S3.putObject s3 putParams))) >>= case _ of
+            Left Retry.TimedOut -> do
               Log.error "Failed to upload object to S3 because the process timed out."
               Eff.fail $ "Could not upload package " <> package <> " due to an error connecting to the storage backend."
-            Failed error -> do
+            Left (Retry.Rejected error) -> do
               Log.error $ "Failed to upload object to S3 because of an exception: " <> Aff.message error
               Eff.fail $ "Could not upload package " <> package <> " due to an error connecting to the storage backend."
-            Succeeded _ ->
+            Right _ ->
               Log.info $ "Uploaded " <> package <> " to the bucket at path " <> packagePath
 
     , delete: \name version -> Eff.provide services do
@@ -159,14 +158,14 @@ live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
         if Array.elem packagePath published then do
           Log.debug $ "Deleting release from the bucket at path " <> packagePath
           let deleteParams = { key: packagePath }
-          Iris.fromAff (withRetryOnTimeout (Aff.attempt (S3.deleteObject s3 deleteParams))) >>= case _ of
-            Cancelled -> do
+          Eff.attempt (Retry.once 30_000 (Iris.tryAff (S3.deleteObject s3 deleteParams))) >>= case _ of
+            Left Retry.TimedOut -> do
               Log.error $ "Timed out when attempting to delete the release of " <> package <> " from S3 at the path " <> packagePath
               Eff.fail $ "Could not delete " <> package <> " from the storage backend."
-            Failed error -> do
+            Left (Retry.Rejected error) -> do
               Log.error $ "Failed to delete object from S3 because of an exception: " <> Aff.message error
               Eff.fail $ "Could not delete package " <> package <> " due to an error connecting to the storage backend."
-            Succeeded _ -> do
+            Right _ -> do
               Log.debug $ "Deleted release of " <> package <> " from S3 at the path " <> packagePath
               Cache.delete cache (cacheKey name version)
         else do
@@ -232,51 +231,29 @@ downloadS3 s3ApiUrl name version expected = do
   let packageUrl = formatPackageUrl s3ApiUrl name version
 
   Log.debug $ "Downloading " <> package <> " from " <> packageUrl
-  response <- Iris.fromAff $ Fetch.withRetryRequest packageUrl {}
+  buffer <- Eff.catch (Http.download packageUrl) \err -> do
+    Log.error $ "Failed to download " <> package <> " from " <> packageUrl <> ": " <> err
+    Eff.fail $ "Could not download " <> package <> " from the storage backend."
+  archiveSize <- Eff.liftEffect $ Buffer.size buffer
+  unless (Int.toNumber archiveSize == expected.bytes) do
+    Log.error $ "Archive for " <> package <> " has size " <> show archiveSize <> " but expected " <> show expected.bytes
+    Eff.fail $ "Integrity check failed for " <> package <> ": size mismatch"
 
-  case response of
-    Cancelled -> do
-      Log.error $ "Failed to download " <> package <> " from " <> packageUrl <> " because of a connection timeout."
-      Eff.fail $ "Failed to download " <> package <> " from the storage backend."
-    Failed (Fetch.FetchError error) -> do
-      Log.error $ "Failed to download " <> package <> " from " <> packageUrl <> " because of an HTTP error: " <> Exception.message error
-      Eff.fail $ "Could not download " <> package <> " from the storage backend."
-    Failed (Fetch.StatusError { status, arrayBuffer: arrayBufferAff }) -> do
-      arrayBuffer <- Iris.fromAff arrayBufferAff
-      buffer <- Eff.liftEffect $ Buffer.fromArrayBuffer arrayBuffer
-      bodyString <- Eff.liftEffect $ Buffer.toString UTF8 (buffer :: Buffer)
-      Log.error $ "Failed to download " <> package <> " from " <> packageUrl <> " because of a bad status code (" <> show status <> ") with body " <> bodyString
-      Eff.fail $ "Could not download " <> package <> " from the storage backend."
-    Succeeded { arrayBuffer: arrayBufferAff } -> do
-      arrayBuffer <- Iris.fromAff arrayBufferAff
+  archiveHash <- Eff.liftEffect $ Sha256.hashBuffer buffer
+  unless (archiveHash == expected.hash) do
+    Log.error $ "Archive for " <> package <> " has hash " <> Sha256.print archiveHash <> " but expected " <> Sha256.print expected.hash
+    Eff.fail $ "Integrity check failed for " <> package <> ": hash mismatch"
 
-      Log.debug $ "Successfully downloaded " <> package <> " into a buffer."
-      buffer :: Buffer <- Eff.liftEffect $ Buffer.fromArrayBuffer arrayBuffer
-
-      -- Verify size
-      archiveSize <- Eff.liftEffect $ Buffer.size buffer
-      unless (Int.toNumber archiveSize == expected.bytes) do
-        Log.error $ "Archive for " <> package <> " has size " <> show archiveSize <> " but expected " <> show expected.bytes
-        Eff.fail $ "Integrity check failed for " <> package <> ": size mismatch"
-
-      -- Verify hash
-      archiveHash <- Eff.liftEffect $ Sha256.hashBuffer buffer
-      unless (archiveHash == expected.hash) do
-        Log.error $ "Archive for " <> package <> " has hash " <> Sha256.print archiveHash <> " but expected " <> Sha256.print expected.hash
-        Eff.fail $ "Integrity check failed for " <> package <> ": hash mismatch"
-
-      Log.debug $ "Verified integrity of " <> package
-      pure buffer
+  Log.debug $ "Verified integrity of " <> package
+  pure buffer
 
 withRetryListObjects :: forall s. S3.Space -> PackageName -> Eff s String (Array String)
 withRetryListObjects s3 name = do
   let package = PackageName.print name
-  result <- Iris.fromAff $ withRetry (defaultRetry { retryOnFailure = \attempt _ -> attempt < 3 }) do
-    Aff.attempt (S3.listObjects s3 { prefix: package <> "/" })
-  case result of
-    Cancelled ->
-      Eff.fail $ "Failed to list S3 objects for " <> package <> " because the process timed out."
-    Failed error ->
-      Eff.fail $ "Failed to list S3 objects for " <> package <> " because of an exception: " <> Aff.message error
-    Succeeded objects ->
-      pure $ map _.key objects
+  let
+    retryable _ Retry.TimedOut = true
+    retryable attempt _ = attempt < 3
+    describe Retry.TimedOut = "Failed to list S3 objects for " <> package <> " because the process timed out."
+    describe (Retry.Rejected err) = "Failed to list S3 objects for " <> package <> " because of an exception: " <> Aff.message err
+  objects <- Eff.mapError describe $ Retry.run 5_000 retryable $ Iris.tryAff (S3.listObjects s3 { prefix: package <> "/" })
+  pure $ map _.key objects

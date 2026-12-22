@@ -25,7 +25,6 @@ package:
     - fetch
     - filterable
     - foldable-traversable
-    - foreign
     - foreign-object
     - formatters
     - http-methods

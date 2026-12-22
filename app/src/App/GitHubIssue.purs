@@ -15,16 +15,15 @@ import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.DateTime (DateTime)
-import Data.Formatter.DateTime as DateTime
+import Data.Int as Int
 import Data.String as String
 import Effect.Aff as Aff
 import Effect.Class.Console as Console
-import Fetch (Method(..))
-import Fetch as Fetch
-import Iris.Effect (class Has, type (&))
+import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
+import Iris.Effect.Time as Time
 import JSON as JSON
 import JSON.Object as CJ.Object
 import Node.FS.Aff as FS.Aff
@@ -39,12 +38,12 @@ import Registry.App.Effect.GitHub as GitHub
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
+import Registry.App.JobClient as JobClient
 import Registry.Constants as Constants
 import Registry.Foreign.JsonRepair as JsonRepair
-import Registry.Foreign.Octokit (GitHubToken, IssueNumber(..), Octokit)
+import Registry.Foreign.Octokit (GitHubError, GitHubToken, IssueNumber(..), Octokit)
 import Registry.Foreign.Octokit as Octokit
-import Registry.Internal.Format as Internal.Format
-import Registry.Operation (AuthenticatedData, AuthenticatedPackageOperation(..), PackageOperation(..), PackageSetOperation(..))
+import Registry.Operation (AuthenticatedData, PackageOperation(..), PackageSetOperation(..))
 import Registry.Operation as Operation
 
 main :: Effect Unit
@@ -55,16 +54,31 @@ main = launchAff_ $ do
       result <- runGitHubIssue env
       case result of
         Left err -> do
-          -- Post error as comment and exit with failure
-          void $ Octokit.request env.octokit $ Octokit.createCommentRequest
-            { address: Constants.registry
-            , issue: env.issue
-            , body: "❌ " <> err
-            }
+          let issue = issueActions env.octokit env.issue
+          void $ Iris.toAff $ issue.comment ("❌ " <> err)
           liftEffect $ Process.exit' 1
         Right _ ->
           -- Issue closing is handled inside runGitHubIssue
           pure unit
+
+type IssueActions =
+  { comment :: String -> Eff None GitHubError Unit
+  , close :: Eff None GitHubError Unit
+  }
+
+issueActions :: Octokit -> IssueNumber -> IssueActions
+issueActions octokit issue = do
+  let
+    address = Constants.registry
+    write request = Iris.fromAff (Octokit.request octokit request) >>= either Eff.fail pure
+  { comment: \body -> write $ Octokit.createCommentRequest { address, issue, body }
+  , close: write $ Octokit.closeIssueRequest { address, issue }
+  }
+
+-- Reporting is best-effort and never counts as a failed status poll.
+report :: forall s e. Has Log s => Eff None GitHubError Unit -> Eff s e Unit
+report action = Eff.catch (Eff.expand action) \err ->
+  Log.warn $ "Failed to update GitHub issue: " <> Octokit.printGitHubError err
 
 runGitHubIssue :: GitHubEventEnv -> Aff (Either String Boolean)
 runGitHubIssue env = do
@@ -76,102 +90,42 @@ runGitHubIssue env = do
       Assembly.provide (Log.terminal env.logVerbosity)
       Assembly.service (GitHub.live { octokit: env.octokit, cache, ref, githubApiUrl: env.resourceEnv.githubApiUrl })
     signer = { username: env.username, privateKey: env.privateKey }
+    issue = issueActions env.octokit env.issue
+    registryApiUrl = env.resourceEnv.registryApiUrl
 
   Iris.toAff $ Assembly.run services do
-    -- Determine endpoint and prepare the JSON payload
-    { endpoint, jsonBody } <- case env.operation of
-      Left packageSetOp@(PackageSetUpdate payload) -> do
-        -- Sign with pacchettibotti if submitter is a trustee
-        request <- signPackageSetIfTrustee signer packageSetOp payload
-        pure
-          { endpoint: "/v1/package-sets"
-          , jsonBody: JSON.print $ CJ.encode Operation.packageSetUpdateRequestCodec request
-          }
+    submission <- case env.operation of
+      Left packageSetOp@(PackageSetUpdate payload) ->
+        JobClient.PackageSetUpdate <$> signPackageSetIfTrustee signer packageSetOp payload
+      Right (Publish payload) -> pure $ JobClient.Publish payload
+      Right (Authenticated auth) ->
+        JobClient.Authenticated <$> signPacchettiBottiIfTrustee signer auth
 
-      Right (Publish payload) -> pure
-        { endpoint: "/v1/publish"
-        , jsonBody: JSON.print $ CJ.encode Operation.publishCodec payload
-        }
-
-      Right (Authenticated auth) -> do
-        -- Re-sign with pacchettibotti if submitter is a trustee
-        signed <- signPacchettiBottiIfTrustee signer auth
-        let
-          endpoint = case signed.payload of
-            Unpublish _ -> "/v1/unpublish"
-            Transfer _ -> "/v1/transfer"
-        pure { endpoint, jsonBody: JSON.print $ CJ.encode Operation.authenticatedCodec signed }
-
-    -- Submit to the registry API
-    let registryApiUrl = env.resourceEnv.registryApiUrl
-    Log.debug $ "Submitting to " <> registryApiUrl <> endpoint
-    submitResult <- Iris.fromAff $ submitJob (registryApiUrl <> endpoint) jsonBody
-    case submitResult of
-      Left err -> Eff.fail $ "Failed to submit job: " <> err
-      Right (DuplicateJob { jobId }) -> do
-        let jobIdStr = unwrap jobId
-        let logsUrl = Constants.dashboardUrl <> "/#/jobs/" <> jobIdStr
-        Log.debug $ "Duplicate job: " <> jobIdStr
-        Iris.fromAff $ void $ Octokit.request env.octokit $ Octokit.createCommentRequest
-          { address: Constants.registry
-          , issue: env.issue
-          , body: "Duplicate job: `" <> jobIdStr <> "`\nLogs: " <> logsUrl
-          }
-        pure false
-      Right (CreatedJob { jobId }) -> do
-        let jobIdStr = unwrap jobId
-        let logsUrl = Constants.dashboardUrl <> "/#/jobs/" <> jobIdStr
-        Log.debug $ "Job created: " <> jobIdStr
-
-        -- Post initial comment with job ID
-        Iris.fromAff $ void $ Octokit.request env.octokit $ Octokit.createCommentRequest
-          { address: Constants.registry
-          , issue: env.issue
-          , body: "Job started: `" <> jobIdStr <> "`\nLogs: " <> logsUrl
-          }
-
-        -- Poll for completion, posting logs as comments
-        pollAndReport env.octokit env.issue env.pollConfig registryApiUrl jobId
-
--- | The V1 response body is unchanged; the HTTP status distinguishes whether
--- | the server created a job (201) or returned an existing duplicate (200).
-data JobSubmissionResult
-  = CreatedJob V1.JobCreatedResponse
-  | DuplicateJob V1.JobCreatedResponse
-
--- | Submit a job to the registry API
-submitJob :: String -> String -> Aff (Either String JobSubmissionResult)
-submitJob url body = do
-  result <- Aff.attempt $ Fetch.fetch url
-    { method: POST
-    , headers: { "Content-Type": "application/json" }
-    , body
-    }
-  case result of
-    Left err -> pure $ Left $ "Network error: " <> Aff.message err
-    Right response -> do
-      responseBody <- response.text
-      if response.status == 200 || response.status == 201 then
-        case JSON.parse responseBody >>= \json -> lmap CJ.DecodeError.print (CJ.decode V1.jobCreatedResponseCodec json) of
-          Left err -> pure $ Left $ "Failed to parse response: " <> err
-          Right jobResponse
-            | response.status == 200 -> pure $ Right $ DuplicateJob jobResponse
-            | otherwise -> pure $ Right $ CreatedJob jobResponse
-      else
-        pure $ Left $ "HTTP " <> show response.status <> ": " <> responseBody
+    { jobId, created } <- Eff.mapError (append "Failed to submit job: " <<< JobClient.printError) $
+      JobClient.submitJob registryApiUrl submission
+    let
+      jobIdStr = unwrap jobId
+      logsUrl = Constants.dashboardUrl <> "/#/jobs/" <> jobIdStr
+      details = "`" <> jobIdStr <> "`\nLogs: " <> logsUrl
+    if created then do
+      Log.debug $ "Job created: " <> jobIdStr
+      report $ issue.comment ("Job started: " <> details)
+      pollAndReport issue env.pollConfig (JobClient.fetchJob registryApiUrl jobId)
+    else do
+      Log.debug $ "Duplicate job: " <> jobIdStr
+      report $ issue.comment ("Duplicate job: " <> details)
+      pure false
 
 -- | Poll a job until it completes, posting logs as GitHub comments.
 -- | Returns true if the job succeeded, false otherwise.
 pollAndReport
   :: forall s e
    . Has Log s
-  => Octokit
-  -> IssueNumber
+  => IssueActions
   -> PollConfig
-  -> URL
-  -> V1.JobId
+  -> (Maybe DateTime -> Eff s JobClient.ClientError V1.Job)
   -> Eff s e Boolean
-pollAndReport octokit issue pollConfig registryApiUrl jobId = go Nothing 0
+pollAndReport issue pollConfig fetchJob = go Nothing 0
   where
   maxConsecutiveErrors :: Int
   maxConsecutiveErrors = 5
@@ -179,18 +133,13 @@ pollAndReport octokit issue pollConfig registryApiUrl jobId = go Nothing 0
   go :: Maybe DateTime -> Int -> Eff s e Boolean
   go lastTimestamp consecutiveErrors
     | consecutiveErrors >= maxConsecutiveErrors = do
-        Iris.fromAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
-          { address: Constants.registry
-          , issue
-          , body: "❌ Failed to poll job status after " <> show maxConsecutiveErrors <> " consecutive errors"
-          }
+        report $ issue.comment $ "❌ Failed to poll job status after " <> show maxConsecutiveErrors <> " consecutive errors"
         pure false
     | otherwise = do
-        Iris.fromAff $ Aff.delay pollConfig.interval
-        result <- Iris.fromAff $ fetchJob registryApiUrl jobId lastTimestamp
-        case result of
+        Time.sleep $ Int.floor $ unwrap pollConfig.interval
+        Eff.attempt (fetchJob lastTimestamp) >>= case _ of
           Left err -> do
-            Log.error $ "Error polling job: " <> err
+            Log.error $ "Error polling job: " <> JobClient.printError err
             go lastTimestamp (consecutiveErrors + 1)
           Right job -> do
             let info = V1.jobInfo job
@@ -205,52 +154,20 @@ pollAndReport octokit issue pollConfig registryApiUrl jobId = go Nothing 0
               let
                 formatLog l = "[" <> V1.printLogLevel l.level <> "] " <> l.message
                 logText = String.joinWith "\n" $ map formatLog newLogs
-              Iris.fromAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
-                { address: Constants.registry
-                , issue
-                , body: "```\n" <> logText <> "\n```"
-                }
+              report $ issue.comment $ "```\n" <> logText <> "\n```"
 
             -- Check if job is done
             case info.finishedAt of
               Just _ -> do
                 let statusMsg = if info.success then "✅ Job completed successfully" else "❌ Job failed"
-                Iris.fromAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
-                  { address: Constants.registry
-                  , issue
-                  , body: statusMsg
-                  }
+                report $ issue.comment statusMsg
                 -- Close the issue on success, leave open on failure
-                when info.success do
-                  Iris.fromAff $ void $ Octokit.request octokit $ Octokit.closeIssueRequest
-                    { address: Constants.registry
-                    , issue
-                    }
+                when info.success $ report issue.close
                 pure info.success
               Nothing -> do
                 -- Continue polling with updated timestamp, reset consecutive errors on success
                 let newTimestamp = Array.last newLogs <#> _.timestamp
                 go (newTimestamp <|> lastTimestamp) 0
-
--- | Fetch job status from the API
-fetchJob :: String -> V1.JobId -> Maybe DateTime -> Aff (Either String V1.Job)
-fetchJob registryApiUrl (V1.JobId jobId) since = do
-  let
-    baseUrl = registryApiUrl <> "/v1/jobs/" <> jobId
-    url = case since of
-      Nothing -> baseUrl <> "?level=NOTICE"
-      Just ts -> baseUrl <> "?level=NOTICE&since=" <> DateTime.format Internal.Format.iso8601DateTime ts
-  result <- Aff.attempt $ Fetch.fetch url { method: GET }
-  case result of
-    Left err -> pure $ Left $ "Network error: " <> Aff.message err
-    Right response -> do
-      responseBody <- response.text
-      if response.status == 200 then
-        case JSON.parse responseBody >>= \json -> lmap CJ.DecodeError.print (CJ.decode V1.jobCodec json) of
-          Left err -> pure $ Left $ "Failed to parse job: " <> err
-          Right job -> pure $ Right job
-      else
-        pure $ Left $ "HTTP " <> show response.status <> ": " <> responseBody
 
 -- | Configuration for polling job status
 type PollConfig =
@@ -308,7 +225,8 @@ initializeGitHub = do
           , "You can try again by commenting on this issue with a corrected payload."
           ]
 
-      Octokit.request octokit (Octokit.createCommentRequest { address: Constants.registry, issue, body: comment }) >>= case _ of
+      let actions = issueActions octokit issue
+      Iris.toAff (actions.comment comment) >>= case _ of
         Left githubError -> Aff.throwError $ Aff.error $ Octokit.printGitHubError githubError
         Right _ -> pure Nothing
 

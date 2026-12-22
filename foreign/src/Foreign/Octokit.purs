@@ -73,14 +73,16 @@ import Data.Variant as Variant
 import Effect.Aff as Aff
 import Effect.Aff.Class (class MonadAff, liftAff)
 import Effect.Class (class MonadEffect, liftEffect)
-import Effect.Uncurried (EffectFn2, EffectFn6, runEffectFn2, runEffectFn6)
+import Effect.Uncurried (EffectFn2, EffectFn7, runEffectFn2, runEffectFn7)
 import Foreign.Object (Object)
 import Foreign.Object as Object
+import JS.Fetch.AbortController (AbortSignal)
 import JSON (JSON)
 import JSON as JSON
 import JSON.Object as JSON.Object
 import JSON.Path as JSON.Path
 import Node.Path (FilePath)
+import Registry.Foreign.Abort as Abort
 import Registry.Internal.Codec as Internal.Codec
 import Type.Proxy (Proxy(..))
 import Unsafe.Coerce (unsafeCoerce)
@@ -326,8 +328,8 @@ type Request a =
   , codec :: CJ.Codec a
   }
 
-foreign import requestImpl :: forall r. EffectFn6 Octokit String (Object String) JSArgs (Object JSON -> r) (JSON -> r) (Promise r)
-foreign import paginateImpl :: forall r. EffectFn6 Octokit String (Object String) JSArgs (Object JSON -> r) (JSON -> r) (Promise r)
+foreign import requestImpl :: forall r. EffectFn7 Octokit String (Object String) JSArgs AbortSignal (Object JSON -> r) (JSON -> r) (Promise r)
+foreign import paginateImpl :: forall r. EffectFn7 Octokit String (Object String) JSArgs AbortSignal (Object JSON -> r) (JSON -> r) (Promise r)
 
 -- | Make a request to the GitHub API
 --
@@ -335,7 +337,8 @@ foreign import paginateImpl :: forall r. EffectFn6 Octokit String (Object String
 -- can then send it with a 'If-None-Match' header for conditional requests.
 request :: forall m a. MonadAff m => Octokit -> Request a -> m (Either GitHubError a)
 request octokit { route, headers, args, paginate, codec } = do
-  result <- liftAff $ Promise.toAffE $ runEffectFn6 (if paginate then paginateImpl else requestImpl) octokit (printGitHubRoute route) headers args Left Right
+  result <- liftAff $ Abort.withSignal \signal -> Promise.toAffE $
+    runEffectFn7 (if paginate then paginateImpl else requestImpl) octokit (printGitHubRoute route) headers args signal Left Right
   pure $ case result of
     Left githubError -> case decodeGitHubAPIError githubError of
       Left decodeError -> Left $ UnexpectedError decodeError

@@ -16,27 +16,20 @@ import Registry.App.Prelude
 
 import ArgParse.Basic (ArgParser)
 import ArgParse.Basic as Arg
-import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
-import Data.Codec.JSON as CJ
 import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Map as Map
 import Data.Set as Set
 import Data.String as String
 import Data.Time.Duration (Hours(..))
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
-import Fetch (Method(..))
-import Fetch as Fetch
 import Iris.Effect (class Has, type (&))
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
-import JSON as JSON
 import Node.Path as Path
 import Node.Process as Process
-import Registry.API.V1 as V1
 import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub (GitHub, GitHubEnv)
@@ -46,6 +39,7 @@ import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
+import Registry.App.JobClient as JobClient
 import Registry.App.Legacy.LenientVersion as LenientVersion
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
@@ -202,31 +196,10 @@ submitPublishJob mode registryApiUrl name version ref = do
 
     Submit -> do
       Log.info $ "Submitting publish job for " <> formatted
-      result <- Iris.fromAff $ submitJob (registryApiUrl <> "/v1/publish") payload
-      case result of
+      Eff.attempt (JobClient.submitJob registryApiUrl (JobClient.Publish payload)) >>= case _ of
         Left err -> do
-          Log.error $ "Failed to submit publish job for " <> formatted <> ": " <> err
+          Log.error $ "Failed to submit publish job for " <> formatted <> ": " <> JobClient.printError err
           pure false
         Right { jobId } -> do
           Log.info $ "Submitted publish job " <> unwrap jobId <> " for " <> formatted
           pure true
-
--- | Submit a job to the registry API
-submitJob :: String -> Operation.PublishData -> Aff (Either String V1.JobCreatedResponse)
-submitJob url payload = do
-  let body = JSON.print $ CJ.encode Operation.publishCodec payload
-  result <- Aff.attempt $ Fetch.fetch url
-    { method: POST
-    , headers: { "Content-Type": "application/json" }
-    , body
-    }
-  case result of
-    Left err -> pure $ Left $ "Network error: " <> Aff.message err
-    Right response -> do
-      responseBody <- response.text
-      if response.status >= 200 && response.status < 300 then
-        case JSON.parse responseBody >>= \json -> lmap CJ.DecodeError.print (CJ.decode V1.jobCreatedResponseCodec json) of
-          Left err -> pure $ Left $ "Failed to parse response: " <> err
-          Right r -> pure $ Right r
-      else
-        pure $ Left $ "HTTP " <> show response.status <> ": " <> responseBody

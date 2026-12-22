@@ -11,7 +11,6 @@ package:
     - console
     - datetime
     - either
-    - fetch
     - foldable-traversable
     - formatters
     - iris-effect

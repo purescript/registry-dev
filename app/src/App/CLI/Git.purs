@@ -6,7 +6,6 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.String as String
 import Data.String.CodeUnits as CodeUnits
-import Effect.Aff (Milliseconds(..))
 import Iris.Effect (class Has)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
@@ -20,6 +19,7 @@ import Registry.App.CLI.Process as Process
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Retry as Retry
 import Registry.Foreign.Octokit (GitHubToken(..))
 import Registry.Foreign.Octokit as Octokit
 import Safe.Coerce (coerce)
@@ -98,59 +98,16 @@ gitCLI args cwd = do
     Normally 0 -> Right (String.trim result.stdout)
     _ -> Left (result.stdout <> result.stderr)
 
--- | The result of checking if a repository is accessible.
-data RepoAccessibility
-  = RepoAccessible
-  -- | The repository definitely does not exist (or is private/inaccessible).
-  | RepoNotFound
-  -- | A transient error occurred (network timeout, DNS failure, etc.) - should retry.
-  | RepoTransientError String
-
-derive instance Eq RepoAccessibility
-
--- | Check if a remote repository exists and is accessible using `git ls-remote`.
--- | Distinguishes between definitive 404s and transient network errors.
--- | Note: GIT_TERMINAL_PROMPT=0 is set globally in flake.nix to prevent credential prompts.
-gitRepoIsAccessible :: String -> Aff RepoAccessibility
-gitRepoIsAccessible url = do
-  result <- gitCLI [ "ls-remote", "--exit-code", url ] Nothing
-  pure case result of
-    Right _ -> RepoAccessible
-    Left err
-      | isRepoNotFoundError err -> RepoNotFound
-      | otherwise -> RepoTransientError err
-
--- | Check if a remote repository exists and is accessible, with automatic retry
--- | on transient network errors. Retries up to 3 times with exponential backoff.
-gitRepoIsAccessibleWithRetry :: String -> Aff RepoAccessibility
-gitRepoIsAccessibleWithRetry url = do
-  let
-    toEither = case _ of
-      RepoAccessible -> Right RepoAccessible
-      RepoNotFound -> Right RepoNotFound
-      RepoTransientError err -> Left err
-    retryOpts = defaultRetry
-      { retryOnFailure = \attempt _ -> attempt <= 3
-      , timeout = Milliseconds 60_000.0
-      }
-  withRetry retryOpts (toEither <$> gitRepoIsAccessible url) >>= case _ of
-    Cancelled -> pure $ RepoTransientError "Timed out checking repository accessibility"
-    Failed err -> pure $ RepoTransientError err
-    Succeeded result -> pure result
-
--- | Run a git command with automatic retry on transient network errors.
--- | Retries up to 3 times with exponential backoff.
-gitCLIWithRetry :: Array String -> Maybe FilePath -> Aff (Either String String)
-gitCLIWithRetry args cwd = do
-  let
-    retryOpts = defaultRetry
-      { retryOnFailure = \attempt err -> attempt <= 3 && isTransientGitError err
-      , timeout = Milliseconds 30_000.0
-      }
-  withRetry retryOpts (gitCLI args cwd) >>= case _ of
-    Cancelled -> pure $ Left "Git operation timed out after retries"
-    Failed err -> pure $ Left err
-    Succeeded result -> pure $ Right result
+-- A definitive 404 is a successful check. Only transport failures need a retry.
+gitRepoIsAccessible :: forall s. String -> Eff s String Boolean
+gitRepoIsAccessible url = Eff.mapError describe $ Retry.run 60_000 (\_ _ -> true) do
+  Iris.fromAff (gitCLI [ "ls-remote", "--exit-code", url ] Nothing) >>= case _ of
+    Right _ -> pure true
+    Left err | isRepoNotFoundError err -> pure false
+    Left err -> Eff.fail err
+  where
+  describe Retry.TimedOut = "Timed out checking repository accessibility"
+  describe (Retry.Rejected err) = err
 
 withGit :: forall s. FilePath -> Array String -> (String -> String) -> Eff s String String
 withGit cwd args onError = Iris.fromAff (gitCLI args (Just cwd)) >>= case _ of
@@ -159,9 +116,13 @@ withGit cwd args onError = Iris.fromAff (gitCLI args (Just cwd)) >>= case _ of
 
 -- | Like withGit, but retries on transient network errors.
 withGitRetry :: forall s. FilePath -> Array String -> (String -> String) -> Eff s String String
-withGitRetry cwd args onError = Iris.fromAff (gitCLIWithRetry args (Just cwd)) >>= case _ of
-  Left error -> Eff.fail (onError error)
-  Right stdout -> pure stdout
+withGitRetry cwd args onError = Eff.mapError (onError <<< describe) $
+  Retry.run 30_000 retryable (withGit cwd args identity)
+  where
+  retryable _ Retry.TimedOut = true
+  retryable _ (Retry.Rejected err) = isTransientGitError err
+  describe Retry.TimedOut = "Git operation timed out after retries"
+  describe (Retry.Rejected err) = err
 
 type GitPullArgs =
   { address :: Octokit.Address
@@ -345,8 +306,11 @@ gitPush { address, committer } cwd = do
         authOrigin :: URL
         authOrigin = coerce (mkAuthOrigin address committer)
 
-      _ <- withGitRetry cwd [ "push", authOrigin ] \error ->
-        "Failed to push to " <> address.owner <> "/" <> address.repo <> " from " <> status.branch <> inRepoErr error
+      -- The remote may already have accepted the push when the deadline expires.
+      let
+        describe Retry.TimedOut = "Git push timed out; check the remote before retrying."
+        describe (Retry.Rejected error) = "Failed to push to " <> address.owner <> "/" <> address.repo <> " from " <> status.branch <> inRepoErr error
+      _ <- Eff.mapError describe $ Retry.once 30_000 (withGit cwd [ "push", authOrigin ] identity)
 
       pure Changed
 

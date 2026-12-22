@@ -13,24 +13,19 @@ import Registry.App.Prelude
 
 import ArgParse.Basic (ArgParser)
 import ArgParse.Basic as Arg
-import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Map as Map
 import Data.Time.Duration (Hours(..))
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
-import Fetch (Method(..))
-import Fetch as Fetch
 import Iris.Effect (class Has, type (&))
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import JSON as JSON
 import Node.Process as Process
-import Registry.API.V1 as V1
 import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.Log (Log)
@@ -39,6 +34,7 @@ import Registry.App.Effect.PackageSets as PackageSets
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
+import Registry.App.JobClient as JobClient
 import Registry.Operation (PackageSetOperation(..))
 import Registry.Operation as Operation
 import Registry.PackageName as PackageName
@@ -170,10 +166,9 @@ update clock mode registryApiUrl = do
                 }
 
             Log.info $ "Submitting package set update..."
-            result <- Iris.fromAff $ submitPackageSetJob (registryApiUrl <> "/v1/package-sets") request
-            case result of
+            Eff.attempt (JobClient.submitJob registryApiUrl (JobClient.PackageSetUpdate request)) >>= case _ of
               Left err -> do
-                Log.error $ "Failed to submit package set job: " <> err
+                Log.error $ "Failed to submit package set job: " <> JobClient.printError err
               Right { jobId } -> do
                 Log.info $ "Submitted package set job " <> unwrap jobId
 
@@ -194,23 +189,3 @@ findRecentUploads clock limit = do
 
   pure $ Map.fromFoldable $ Array.catMaybes $ flip map (Map.toUnfoldable allMetadata) \(Tuple name metadata) ->
     map (Tuple name) $ getLatestRecentVersion metadata
-
--- | Submit a package set job to the registry API
-submitPackageSetJob :: String -> Operation.PackageSetUpdateRequest -> Aff (Either String V1.JobCreatedResponse)
-submitPackageSetJob url request = do
-  let body = JSON.print $ CJ.encode Operation.packageSetUpdateRequestCodec request
-  result <- Aff.attempt $ Fetch.fetch url
-    { method: POST
-    , headers: { "Content-Type": "application/json" }
-    , body
-    }
-  case result of
-    Left err -> pure $ Left $ "Network error: " <> Aff.message err
-    Right response -> do
-      responseBody <- response.text
-      if response.status >= 200 && response.status < 300 then
-        case JSON.parse responseBody >>= \json -> lmap CJ.DecodeError.print (CJ.decode V1.jobCreatedResponseCodec json) of
-          Left err -> pure $ Left $ "Failed to parse response: " <> err
-          Right r -> pure $ Right r
-      else
-        pure $ Left $ "HTTP " <> show response.status <> ": " <> responseBody

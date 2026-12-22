@@ -13,6 +13,7 @@ import Test.Registry.App.Effect.PackageSets as Test.Effect.PackageSets
 import Test.Registry.App.Effect.Registry as Test.Effect.Registry
 import Test.Registry.App.GitHubIssue as Test.GitHubIssue
 import Test.Registry.App.Iris.Aff as Test.Iris.Aff
+import Test.Registry.App.Iris.Retry as Test.Iris.Retry
 import Test.Registry.App.Legacy.LenientRange as Test.Legacy.LenientRange
 import Test.Registry.App.Legacy.LenientVersion as Test.Legacy.LenientVersion
 import Test.Registry.App.Legacy.Manifest as Test.Legacy.Manifest
@@ -48,6 +49,7 @@ main = runSpecAndExitProcess' config [ consoleReporter ] do
     Test.GitHubIssue.spec
 
   Spec.describe "Registry.App.Iris.Aff" Test.Iris.Aff.spec
+  Spec.describe "Registry.App.Iris.Retry" Test.Iris.Retry.spec
 
   Spec.describe "Registry.App.Legacy" do
     Spec.describe "Lenient Version" Test.Legacy.LenientVersion.spec

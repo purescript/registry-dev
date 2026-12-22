@@ -1,10 +1,7 @@
 module Registry.App.Prelude
   ( LogVerbosity(..)
   , PursPublishMethod(..)
-  , Retry
-  , RetryResult(..)
   , URL
-  , defaultRetry
   , formatPackageVersion
   , fromJust'
   , mapKeys
@@ -28,8 +25,6 @@ module Registry.App.Prelude
   , traverseKeys
   , unsafeFromJust
   , unsafeFromRight
-  , withRetry
-  , withRetryOnTimeout
   , writeJsonFile
   ) where
 
@@ -40,7 +35,6 @@ import Control.Alt ((<|>)) as Extra
 import Control.Alternative (guard) as Extra
 import Control.Monad.Except (Except, ExceptT(..), except) as Extra
 import Control.Monad.Trans.Class (lift) as Extra
-import Control.Parallel.Class as Parallel
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray) as Extra
 import Data.Bifunctor (bimap, lmap) as Extra
@@ -50,10 +44,8 @@ import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Either (Either(..), either, fromLeft, fromRight', hush, isRight, note) as Either
 import Data.Foldable (all, and, any, fold) as Extra
-import Data.Foldable as Foldable
 import Data.FoldableWithIndex (foldlWithIndex, forWithIndex_) as Extra
 import Data.Identity (Identity) as Extra
-import Data.Int as Int
 import Data.List (List) as Extra
 import Data.Map (Map) as Extra
 import Data.Map as Map
@@ -160,77 +152,6 @@ mapKeys k = Map.fromFoldable <<< map (Extra.lmap k) <<< (Map.toUnfoldable :: _ -
 
 traverseKeys :: forall a b v. Ord a => Ord b => (a -> Either.Either String b) -> Extra.Map a v -> Either.Either String (Extra.Map b v)
 traverseKeys k = map Map.fromFoldable <<< Extra.traverse (Extra.ltraverse k) <<< (Map.toUnfoldable :: _ -> Array _)
-
-withRetryOnTimeout :: forall err a. Extra.Aff (Either.Either err a) -> Extra.Aff (RetryResult err a)
-withRetryOnTimeout = withRetry defaultRetry
-
-type Retry err =
-  { timeout :: Aff.Milliseconds
-  , cleanupOnCancel :: Extra.Aff Unit
-  , retryOnCancel :: Int -> Boolean
-  , cleanupOnFailure :: err -> Extra.Aff Unit
-  , retryOnFailure :: Int -> err -> Boolean
-  }
-
--- | Default retry configuration, which retries on cancellation but does not
--- | retry on failure.
-defaultRetry :: forall err. Retry err
-defaultRetry =
-  { timeout: Aff.Milliseconds 5000.0
-  , cleanupOnCancel: pure unit
-  , retryOnCancel: \attempt -> attempt <= 3
-  , cleanupOnFailure: \_ -> pure unit
-  , retryOnFailure: \_ _ -> false
-  }
-
-data RetryResult err a
-  = Cancelled
-  | Failed err
-  | Succeeded a
-
-derive instance (Eq err, Eq a) => Eq (RetryResult err a)
-
--- | Attempt an effectful computation that can fail by specifying how to retry
--- | the request and whether it should time out.
-withRetry :: forall err a. Retry err -> Extra.Aff (Either.Either err a) -> Extra.Aff (RetryResult err a)
-withRetry { timeout: Aff.Milliseconds timeout, retryOnCancel, retryOnFailure, cleanupOnCancel, cleanupOnFailure } action = do
-  let
-    runAction :: Extra.Aff (Either.Either err a) -> Int -> Extra.Aff (RetryResult err a)
-    runAction action' ms = do
-      Parallel.sequential $ Foldable.oneOf
-        [ Parallel.parallel $ action' >>= case _ of
-            Either.Left err -> pure $ Failed err
-            Either.Right val -> pure $ Succeeded val
-        , Parallel.parallel (runTimeout ms)
-        ]
-
-    runTimeout :: Int -> Extra.Aff (RetryResult err a)
-    runTimeout ms = do
-      _ <- Aff.delay (Aff.Milliseconds (Int.toNumber ms))
-      pure Cancelled
-
-    retry :: Int -> RetryResult err a -> Extra.Aff (RetryResult err a)
-    retry attempt = case _ of
-      Cancelled ->
-        if retryOnCancel attempt then do
-          let newTimeout = Int.floor timeout `Int.pow` (attempt + 1)
-          cleanupOnCancel
-          retry (attempt + 1) =<< runAction action newTimeout
-        else do
-          cleanupOnCancel
-          pure Cancelled
-      Failed err ->
-        if retryOnFailure attempt err then do
-          let newTimeout = Int.floor timeout `Int.pow` (attempt + 1)
-          cleanupOnFailure err
-          retry (attempt + 1) =<< runAction action newTimeout
-        else do
-          cleanupOnFailure err
-          pure (Failed err)
-      Succeeded result ->
-        pure (Succeeded result)
-
-  retry 1 =<< runAction action (Int.floor timeout)
 
 -- | Get the current time, standardizing on the UTC timezone to avoid ambiguity
 -- | when running on different machines.

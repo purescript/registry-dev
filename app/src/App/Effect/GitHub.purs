@@ -35,6 +35,7 @@ import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Retry as Retry
 import Registry.App.Legacy.Types (RawVersion(..))
 import Registry.Foreign.JsonRepair as JsonRepair
 import Registry.Foreign.Octokit (Address, GitHubError(..), GitHubRoute(..), Octokit, Request, Tag, Team)
@@ -205,29 +206,21 @@ request env@{ ref: CacheRef ref } githubRequest@{ route: route@(GitHubRoute meth
       Log.debug $ "Not a cacheable route: " <> printedRoute <> ", requesting without the cache..."
       requestWithBackoff env githubRequest
 
--- | Apply exponential backoff to requests that hang, but without cancelling
--- | requests if we have reached our rate limit and have been throttled.
+-- | Leave rate limits to Octokit. A 304 validates a cache entry immediately.
 requestWithBackoff :: forall s a. Has Log s => GitHubEnv -> Request a -> Eff s GitHubError a
 requestWithBackoff { octokit, githubApiUrl } githubRequest = do
   let route = Octokit.printGitHubRoute githubRequest.route
   Log.debug $ "Making request to " <> route <> " with base URL " <> githubApiUrl
-  result <- Iris.fromAff do
-    let
-      retryOptions = defaultRetry
-        { retryOnFailure = \attempt err -> case err of
-            UnexpectedError _ -> false
-            DecodeError _ -> false
-            -- https://docs.github.com/en/rest/overview/resources-in-the-rest-api?apiVersion=2022-11-28#exceeding-the-rate-limit
-            APIError { statusCode } | statusCode >= 400 && statusCode <= 500 -> false
-            APIError _ -> attempt <= 3
-        }
-    withRetry retryOptions (Octokit.request octokit githubRequest)
-  case result of
-    Cancelled -> Eff.fail $ APIError { statusCode: 400, message: "Unable to reach GitHub servers." }
-    Failed err -> do
+  let
+    retryable _ Retry.TimedOut = true
+    retryable _ (Retry.Rejected (APIError { statusCode })) = statusCode > 500
+    retryable _ _ = false
+    send = Iris.fromAff (Octokit.request octokit githubRequest) >>= either Eff.fail pure
+  Eff.catch (Retry.run 5_000 retryable send) case _ of
+    Retry.TimedOut -> Eff.fail $ APIError { statusCode: 400, message: "Unable to reach GitHub servers." }
+    Retry.Rejected err -> do
       Log.debug $ "Request failed with error: " <> Octokit.printGitHubError err
       Eff.fail err
-    Succeeded success -> pure success
 
 type RequestResult =
   { modified :: DateTime

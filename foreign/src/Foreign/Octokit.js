@@ -14,7 +14,7 @@ export const newOctokitImpl = (authToken, baseUrl) => {
     throttle: {
       onRateLimit: (retryAfter, options) => {
         // Retry twice after hitting a rate limit error, then give up
-        if (options.request.retryCount <= 2) {
+        if (options.method === "GET" && options.request.retryCount <= 2) {
           return true;
         }
       },
@@ -24,10 +24,12 @@ export const newOctokitImpl = (authToken, baseUrl) => {
   return octokit;
 };
 
-export function requestImpl(octokit, route, headers, args, onError, onSuccess) {
-  args["headers"] = headers;
+export function requestImpl(octokit, route, headers, args, signal, onError, onSuccess) {
+  const request = route.startsWith("GET ")
+    ? { signal }
+    : { signal, retries: 0, redirect: "error" };
   return octokit
-    .request(route, args)
+    .request(route, { ...args, headers, request })
     .then((data) => onSuccess(data))
     .catch((err) => onError(err));
 }
@@ -37,12 +39,14 @@ export function paginateImpl(
   route,
   headers,
   args,
+  signal,
   onError,
   onSuccess
 ) {
-  args["headers"] = headers;
+  // paginate rebuilds each request from method, URL and headers only.
+  const page = octokit.request.defaults({ request: { signal } });
   return octokit
-    .paginate(route, args)
+    .paginate(page, octokit.request.endpoint.merge(route, { ...args, headers }))
     .then((data) => onSuccess(data))
     .catch((err) => onError(err));
 }

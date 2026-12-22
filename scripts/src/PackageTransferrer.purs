@@ -15,15 +15,11 @@ import Registry.App.Prelude
 
 import ArgParse.Basic (ArgParser)
 import ArgParse.Basic as Arg
-import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Map as Map
 import Data.String as String
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
-import Fetch (Method(..))
-import Fetch as Fetch
 import Iris.Effect (class Has, type (&))
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
@@ -31,7 +27,6 @@ import Iris.Effect.Eff as Eff
 import JSON as JSON
 import Node.Path as Path
 import Node.Process as Process
-import Registry.API.V1 as V1
 import Registry.App.Auth as Auth
 import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Env as Env
@@ -42,6 +37,7 @@ import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
+import Registry.App.JobClient as JobClient
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
 import Registry.Operation (AuthenticatedPackageOperation(..))
@@ -224,10 +220,9 @@ submitTransferJob mode maybePrivateKey registryApiUrl name newLocation = do
           }
 
       Log.info $ "Submitting transfer job for " <> formatted
-      result <- Iris.fromAff $ submitJob (registryApiUrl <> "/v1/transfer") authenticatedData
-      case result of
+      Eff.attempt (JobClient.submitJob registryApiUrl (JobClient.Authenticated authenticatedData)) >>= case _ of
         Left err ->
-          Log.error $ "Failed to submit transfer job for " <> formatted <> ": " <> err
+          Log.error $ "Failed to submit transfer job for " <> formatted <> ": " <> JobClient.printError err
         Right { jobId } ->
           Log.info $ "Submitted transfer job " <> unwrap jobId <> " for " <> formatted
 
@@ -235,23 +230,3 @@ formatLocation :: Location -> String
 formatLocation = case _ of
   GitHub { owner, repo } -> owner <> "/" <> repo
   Git { url } -> url
-
--- | Submit a transfer job to the registry API
-submitJob :: String -> Operation.AuthenticatedData -> Aff (Either String V1.JobCreatedResponse)
-submitJob url authData = do
-  let body = JSON.print $ CJ.encode Operation.authenticatedCodec authData
-  result <- Aff.attempt $ Fetch.fetch url
-    { method: POST
-    , headers: { "Content-Type": "application/json" }
-    , body
-    }
-  case result of
-    Left err -> pure $ Left $ "Network error: " <> Aff.message err
-    Right response -> do
-      responseBody <- response.text
-      if response.status >= 200 && response.status < 300 then
-        case JSON.parse responseBody >>= \json -> lmap CJ.DecodeError.print (CJ.decode V1.jobCreatedResponseCodec json) of
-          Left err -> pure $ Left $ "Failed to parse response: " <> err
-          Right r -> pure $ Right r
-      else
-        pure $ Left $ "HTTP " <> show response.status <> ": " <> responseBody

@@ -18,8 +18,10 @@ import Data.JSDate (JSDate)
 import Data.Traversable (for)
 import Effect.Aff.Class (class MonadAff, liftAff)
 import Effect.Class (class MonadEffect, liftEffect)
-import Effect.Uncurried (EffectFn2, runEffectFn2)
+import Effect.Uncurried (EffectFn2, EffectFn3, runEffectFn2, runEffectFn3)
+import JS.Fetch.AbortController (AbortSignal)
 import Node.Buffer (Buffer)
+import Registry.Foreign.Abort as Abort
 
 foreign import data S3 :: Type
 
@@ -52,12 +54,12 @@ type JSListResponse =
 type ListParams = { prefix :: String }
 type ListResponse = { key :: String, size :: Int, eTag :: String }
 
-foreign import listObjectsImpl :: EffectFn2 S3 JSListParams (Promise (Array JSListResponse))
+foreign import listObjectsImpl :: EffectFn3 S3 JSListParams AbortSignal (Promise (Array JSListResponse))
 
 listObjects :: forall m. MonadAff m => Space -> ListParams -> m (Array ListResponse)
 listObjects space params = do
   let jsParams = { "Bucket": space.bucket, "Prefix": params.prefix }
-  jsObjs <- liftAff $ Promise.toAffE (runEffectFn2 listObjectsImpl space.conn jsParams)
+  jsObjs <- liftAff $ Abort.withSignal \signal -> Promise.toAffE (runEffectFn3 listObjectsImpl space.conn jsParams signal)
   for jsObjs \obj -> pure { key: obj."Key", size: obj."Size", eTag: obj."ETag" } -- TODO: pull more props if needed
 
 -- Add more params as needed:
@@ -75,7 +77,7 @@ data ACL = Private | PublicRead
 type PutParams = { key :: String, body :: Buffer, acl :: ACL }
 type PutResponse = { eTag :: String }
 
-foreign import putObjectImpl :: EffectFn2 S3 JSPutParams (Promise JSPutResponse)
+foreign import putObjectImpl :: EffectFn3 S3 JSPutParams AbortSignal (Promise JSPutResponse)
 
 putObject :: forall m. MonadAff m => Space -> PutParams -> m PutResponse
 putObject space params = do
@@ -84,7 +86,7 @@ putObject space params = do
       Private -> "private"
       PublicRead -> "public-read"
   let jsParams = { "Bucket": space.bucket, "Key": params.key, "Body": params.body, "ACL": jsACL }
-  res <- liftAff $ Promise.toAffE (runEffectFn2 putObjectImpl space.conn jsParams)
+  res <- liftAff $ Abort.withSignal \signal -> Promise.toAffE (runEffectFn3 putObjectImpl space.conn jsParams signal)
   pure { eTag: res."ETag" }
 
 -- https://docs.aws.amazon.com/AWSJavaScriptSDK/latest/AWS/S3.html#deleteObject-property
@@ -99,7 +101,7 @@ type JSDeleteResponse =
   , "RequestCharged" :: String
   }
 
-foreign import deleteObjectImpl :: EffectFn2 S3 JSDeleteParams (Promise JSDeleteResponse)
+foreign import deleteObjectImpl :: EffectFn3 S3 JSDeleteParams AbortSignal (Promise JSDeleteResponse)
 
 type DeleteParams =
   { key :: String
@@ -114,7 +116,7 @@ type DeleteResponse =
 deleteObject :: forall m. MonadAff m => Space -> DeleteParams -> m DeleteResponse
 deleteObject space params = do
   let jsParams = { "Bucket": space.bucket, "Key": params.key }
-  result <- liftAff $ Promise.toAffE (runEffectFn2 deleteObjectImpl space.conn jsParams)
+  result <- liftAff $ Abort.withSignal \signal -> Promise.toAffE (runEffectFn3 deleteObjectImpl space.conn jsParams signal)
   pure
     { deleteMarker: result."DeleteMarker"
     , versionId: result."VersionId"

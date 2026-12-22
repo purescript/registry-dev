@@ -2,16 +2,15 @@ module Registry.App.Server.Healthcheck (run, report) where
 
 import Registry.App.Prelude
 
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
 import Effect.Exception as Exception
 import Effect.Ref as Ref
-import Fetch as Fetch
 import Iris.Effect (None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import Iris.Effect.Time as Time
-import Registry.App.Iris.Aff as Iris
+import JS.Fetch.Headers as Headers
+import Registry.App.Http as Http
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.Env (ServerEnv)
 import Registry.App.Server.Env as Env
@@ -44,17 +43,13 @@ run env url = Time.sleep 60_000 *> loop
 
 -- | Bound requests and use abortable fetch so an unreachable monitoring service
 -- | cannot hold up subsequent reports. Only send sanitized operational details.
-report :: String -> Either String Unit -> Eff None Aff.Error Unit
+report :: String -> Either String Unit -> Eff None Exception.Error Unit
 report url health = do
-  Time.timeout 10_000 (Iris.fromAff (Aff.attempt send)) >>= case _ of
-    Nothing -> Eff.fail $ Aff.error "Healthcheck request timed out"
-    Just result -> either Eff.fail pure result
-  where
-  send = do
-    let
-      target = either (const $ url <> "/fail") (const url) health
-      body = either identity (const "Database reachable; executor operational (idle or processing jobs)") health
-    response <- Fetch.fetch target { method: Fetch.POST, body }
-    unless (response.status == 200) $ Aff.throwError $ Aff.error "Healthchecks returned non-200"
-    text <- response.text
-    unless (text == "OK") $ Aff.throwError $ Aff.error "Healthchecks did not accept the report"
+  let
+    target = either (const $ url <> "/fail") (const url) health
+    body = either identity (const "Database reachable; executor operational (idle or processing jobs)") health
+  Time.timeout 10_000 (Http.post target Headers.empty body) >>= case _ of
+    Nothing -> Eff.fail $ Exception.error "Healthcheck request timed out"
+    Just { status, body: text } -> do
+      unless (status == 200) $ Eff.fail $ Exception.error "Healthchecks returned non-200"
+      unless (text == "OK") $ Eff.fail $ Exception.error "Healthchecks did not accept the report"

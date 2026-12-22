@@ -5,12 +5,22 @@ module Test.Registry.App.GitHubIssue
 import Registry.App.Prelude
 
 import Codec.JSON.DecodeError as CJ.DecodeError
+import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Map as Map
+import Data.Time.Duration (Milliseconds(..))
+import Effect.Ref as Ref
+import Iris.Effect.Eff as Eff
+import Iris.Effect.Environment as Environment
 import JSON as JSON
 import Node.Path as Path
+import Registry.API.V1 as V1
+import Registry.App.Effect.Log as Log
 import Registry.App.GitHubIssue as GitHubIssue
+import Registry.App.Iris.Aff as Iris
+import Registry.App.JobClient as JobClient
 import Registry.Foreign.Octokit (IssueNumber(..))
+import Registry.Foreign.Octokit as Octokit
 import Registry.Operation (PackageOperation(..), PackageSetOperation(..))
 import Registry.Operation as Operation
 import Registry.Test.Assert as Assert
@@ -19,9 +29,46 @@ import Test.Spec (Spec)
 import Test.Spec as Spec
 
 spec :: Spec Unit
-spec =
+spec = do
   Spec.describe "Decodes GitHub event to Operation"
     decodeEventsToOps
+
+  Spec.it "uses V1 status for legacy responses and preserves publish dispositions" do
+    let
+      decode status body = JobClient.decodeSubmission { status, body }
+      jobId = V1.JobId "abc"
+      legacy = """{"jobId":"abc"}"""
+    decode 201 legacy `Assert.shouldEqual` Right { jobId, created: true, disposition: Nothing }
+    decode 200 legacy `Assert.shouldEqual` Right { jobId, created: false, disposition: Nothing }
+    decode 201 """{"jobId":"abc","disposition":"created"}"""
+      `Assert.shouldEqual` Right { jobId, created: true, disposition: Just V1.Created }
+    decode 200 """{"jobId":"abc","disposition":"duplicate-active"}"""
+      `Assert.shouldEqual` Right { jobId, created: false, disposition: Just V1.DuplicateActive }
+    decode 200 """{"jobId":"abc","disposition":"already-published"}"""
+      `Assert.shouldEqual` Right { jobId, created: false, disposition: Just V1.AlreadyPublishedSubmission }
+    decode 503 legacy `Assert.shouldEqual` Left (JobClient.HttpError 503 legacy)
+    case decode 201 "{}" of
+      Left (JobClient.DecodeError "response" _) -> pure unit
+      _ -> Assert.fail "Expected a missing job ID to fail decoding"
+
+  Spec.it "stops after five failed polls without replaying a failed status comment" do
+    polls <- liftEffect $ Ref.new 0
+    writes <- liftEffect $ Ref.new []
+    let
+      fetch _ = do
+        Eff.liftEffect $ Ref.modify_ (_ + 1) polls
+        Eff.fail $ JobClient.HttpError 503 "unavailable"
+      issue =
+        { comment: \body -> do
+            Eff.liftEffect $ Ref.modify_ (flip Array.snoc body) writes
+            Eff.fail $ Octokit.UnexpectedError "lost acknowledgement"
+        , close: Eff.liftEffect $ Ref.modify_ (flip Array.snoc "close") writes
+        }
+    result <- Iris.toAff $ Eff.provide (Environment.singleton (Log.terminal Quiet)) $
+      GitHubIssue.pollAndReport issue { interval: Milliseconds 0.0 } fetch
+    Assert.shouldEqualRight false result
+    liftEffect (Ref.read polls) >>= Assert.shouldEqual 5
+    liftEffect (Ref.read writes) >>= Assert.shouldEqual [ "❌ Failed to poll job status after 5 consecutive errors" ]
 
 decodeEventsToOps :: Spec.Spec Unit
 decodeEventsToOps = do

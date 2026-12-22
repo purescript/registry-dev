@@ -9,6 +9,7 @@ import {
 export const connectImpl = ({ key, secret }, endpoint) =>
   new S3({
     forcePathStyle: false,
+    maxAttempts: 1, // The caller owns retries and knows which operations are safe to replay.
     endpoint,
     region: "us-east-1",
     credentials: {
@@ -17,20 +18,16 @@ export const connectImpl = ({ key, secret }, endpoint) =>
     },
   });
 
-export const listObjectsImpl = async (s3, params) => {
-  const data = await s3.send(new ListObjectsCommand(params));
+export const listObjectsImpl = async (s3, params, abortSignal) => {
+  const data = await s3.send(new ListObjectsCommand(params), { abortSignal });
   return data["Contents"] || [];
 };
 
-export const putObjectImpl = async (s3, params) => {
-  const data = await s3.send(new PutObjectCommand(params));
-  return data;
-};
+export const putObjectImpl = (s3, params, abortSignal) =>
+  s3.send(new PutObjectCommand(params), { abortSignal });
 
-export const deleteObjectImpl = async (s3, params) => {
-  const data = await s3.send(new DeleteObjectCommand(params));
-  return data;
-};
+export const deleteObjectImpl = (s3, params, abortSignal) =>
+  s3.send(new DeleteObjectCommand(params), { abortSignal });
 
 // Delete all objects in a bucket (lists with pagination, deletes in batches of 1000)
 export const deleteAllObjectsImpl = async (s3, params) => {
