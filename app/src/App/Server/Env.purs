@@ -11,8 +11,9 @@ import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff as Eff
 import Node.Path as Path
 import Registry.API.V1 (JobId)
-import Registry.App.API (BuildCache(..), PublishServices)
+import Registry.App.API (CompilerCache(..), PublishServices, PursGraphCache(..))
 import Registry.App.CLI.Git as Git
+import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Db (Db)
 import Registry.App.Effect.Db as Db
 import Registry.App.Effect.Env (ResourceEnv)
@@ -132,7 +133,8 @@ services env jobId = do
   Assembly.do
     Assembly.service (Eff.liftEffect (logger env jobId))
     Assembly.provide (Db.live env.db)
-    Assembly.provide (BuildCache cache)
+    Assembly.provide (CompilerCache (Cache.fs cache))
+    Assembly.provide (PursGraphCache (Cache.fs cache))
     Assembly.service (GitHub.live { octokit: env.octokit, cache, ref: env.githubCacheRef, githubApiUrl })
     Assembly.service (Registry.liveRead registryEnv)
     Assembly.service (Registry.liveWrite registryEnv)

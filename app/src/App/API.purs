@@ -1,11 +1,14 @@
 module Registry.App.API
-  ( BuildCache(..)
+  ( Compilation
+  , CompilerCache(..)
   , LicenseValidationError(..)
   , ManifestOrigin(..)
   , ParsedManifest
   , PublishedPackage
   , PublishServices
   , PublishResult
+  , PursGraph
+  , PursGraphCache(..)
   , authenticated
   , copyPackageSourceFiles
   , findAllCompilers
@@ -58,10 +61,11 @@ import Registry.API.V1 (PackageSetJobData, PublishJobDisposition(..))
 import Registry.App.Auth as Auth
 import Registry.App.CLI.Licensee as Licensee
 import Registry.App.CLI.Process as Process
-import Registry.App.CLI.Purs (CompilerFailure(..), compilerFailureCodec)
+import Registry.App.CLI.Purs (CompilerFailure(..))
 import Registry.App.CLI.Purs as Purs
 import Registry.App.CLI.PursVersions as PursVersions
 import Registry.App.CLI.Tar as Tar
+import Registry.App.Effect.Cache (class CacheKey, class FsEncodable, Cache)
 import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
@@ -322,7 +326,7 @@ authenticated pacchettiBotti auth = case auth.payload of
         Registry.writeMetadata payload.name updated
         Log.notice "Successfully transferred your package!"
 
-type PublishServices = Log & RegistryRead & RegistryWrite & Storage & Source & Pursuit & BuildCache
+type PublishServices = Log & RegistryRead & RegistryWrite & Storage & Source & Pursuit & CompilerCache & PursGraphCache
 
 type PublishedPackage =
   { compiler :: Version
@@ -857,10 +861,9 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       -- In this step we run 'purs graph' to get a graph of the package source
       -- and installed dependencies and use that to determine if the manifest
       -- contains any unused or missing dependencies.
-      BuildCache cacheDir <- Eff.service @BuildCache
-      graphKey <- buildKey "PursGraph" (Manifest receivedManifest) validatedResolutions pursGraphCompiler
-      let graphCodec = CJ.Common.either compilerFailureCodec CJ.string
-      pursGraphResult <- Cache.getJson cacheDir graphKey graphCodec >>= case _ of
+      PursGraphCache graphs <- Eff.service @PursGraphCache
+      graphKey <- PursGraph <$> buildKey (Manifest receivedManifest) validatedResolutions pursGraphCompiler
+      pursGraphResult <- Cache.get graphs graphKey >>= case _ of
         Just cached -> do
           Log.debug "Using cached purs graph result"
           pure $ map denormalizePaths cached
@@ -868,7 +871,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
           Log.debug "No cached purs graph, running purs graph..."
           result <- Iris.fromAff (Purs.callCompiler { command: pursGraphCmd, version: Just pursGraphCompiler, cwd: Nothing })
           let normalizedResult = map normalizePaths result
-          Cache.putJson cacheDir graphKey graphCodec normalizedResult
+          Cache.put graphs graphKey normalizedResult
           pure result
 
       case pursGraphResult of
@@ -943,8 +946,9 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       -- Check compiler cache before compiling - if we have a cached successful
       -- compilation with the same manifest/resolutions/compiler, skip compilation.
       let manifest = Manifest receivedManifest
-      key <- buildKey "Compilation" manifest validatedResolutions compiler
-      Cache.getJson cacheDir key compilationCodec >>= case _ of
+      CompilerCache compilations <- Eff.service @CompilerCache
+      key <- Compilation <$> buildKey manifest validatedResolutions compiler
+      Cache.get compilations key >>= case _ of
         Just { result: Right _ } -> do
           Log.debug "Using cached successful compilation, skipping compilation step"
         _ -> do
@@ -961,7 +965,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
               Eff.fail $ "Publishing failed due to a compiler error:\n\n" <> error
             Right _ -> do
               -- Cache the successful compilation so findAllCompilers can reuse it
-              Cache.putJson cacheDir key compilationCodec { target: compiler, result: Right unit }
+              Cache.put compilations key { target: compiler, result: Right unit }
               pure unit
 
       Log.notice "Package source is verified! Packaging tarball and uploading to the storage backend..."
@@ -1088,11 +1092,11 @@ type FindAllCompilersResult =
 -- | resolutions from the given array of compilers.
 findAllCompilers
   :: forall s
-   . Has (RegistryRead & Storage & BuildCache & Log) s
+   . Has (RegistryRead & Storage & CompilerCache & Log) s
   => { source :: FilePath, manifest :: Manifest, compilers :: NonEmptyArray Version }
   -> Eff s String FindAllCompilersResult
 findAllCompilers { source, manifest, compilers } = do
-  BuildCache cacheDir <- Eff.service @BuildCache
+  CompilerCache compilations <- Eff.service @CompilerCache
   { compilerIndex } <- MatrixBuilder.readMatrixSnapshot
   checkedCompilers <- for compilers \target -> do
     Log.debug $ "Trying compiler " <> Version.print target
@@ -1110,8 +1114,8 @@ findAllCompilers { source, manifest, compilers } = do
             , Version.print target
             , ")."
             ]
-        key <- buildKey "Compilation" manifest resolutions target
-        Cache.getJson cacheDir key compilationCodec >>= case _ of
+        key <- Compilation <$> buildKey manifest resolutions target
+        Cache.get compilations key >>= case _ of
           Nothing -> do
             Log.debug $ "No cached compilation, compiling with compiler " <> Version.print target
             result <- Temp.withTempDir \workdir -> do
@@ -1130,7 +1134,7 @@ findAllCompilers { source, manifest, compilers } = do
                 Log.info $ "Compilation failed with compiler " <> Version.print target <> ":\n" <> MatrixBuilder.printCompilerFailure target err
               Right _ -> do
                 Log.debug $ "Compilation succeeded with compiler " <> Version.print target
-            Cache.putJson cacheDir key compilationCodec { target, result: map (const unit) result }
+            Cache.put compilations key { target, result: map (const unit) result }
 
             pure $ bimap (Tuple target <<< Right) (const target) result
           Just { result } ->
@@ -1346,19 +1350,34 @@ getPacchettiBotti publicKey = Owner
 packagingTeam :: Team
 packagingTeam = { org: "purescript", team: "packaging" }
 
-newtype BuildCache = BuildCache FilePath
+type CompilationResult = { target :: Version, result :: Either CompilerFailure Unit }
 
-compilationCodec :: CJ.Codec { target :: Version, result :: Either CompilerFailure Unit }
-compilationCodec = CJ.named "FindAllCompilersResult" $ CJ.Record.object
-  { target: Version.codec
-  , result: CJ.Common.either compilerFailureCodec CJ.null
-  }
+newtype Compilation = Compilation String
+newtype CompilerCache = CompilerCache (Cache Compilation CompilationResult)
 
-buildKey :: forall s e. String -> Manifest -> Map PackageName Version -> Version -> Eff s e String
-buildKey prefix (Manifest manifest) resolutions compiler = do
+instance CacheKey Compilation CompilationResult where
+  keyId (Compilation key) = "Compilation__" <> key
+
+instance FsEncodable Compilation CompilationResult where
+  encoding _ = Cache.json $ CJ.named "FindAllCompilersResult" $ CJ.Record.object
+    { target: Version.codec
+    , result: CJ.Common.either Purs.compilerFailureCodec CJ.null
+    }
+
+newtype PursGraph = PursGraph String
+newtype PursGraphCache = PursGraphCache (Cache PursGraph (Either CompilerFailure String))
+
+instance CacheKey PursGraph (Either CompilerFailure String) where
+  keyId (PursGraph key) = "PursGraph__" <> key
+
+instance FsEncodable PursGraph (Either CompilerFailure String) where
+  encoding _ = Cache.json $ CJ.Common.either Purs.compilerFailureCodec CJ.string
+
+buildKey :: forall s e. Manifest -> Map PackageName Version -> Version -> Eff s e String
+buildKey (Manifest manifest) resolutions compiler = do
   let inputs = foldlWithIndex (\name prev version -> formatPackageVersion name version <> prev) "" resolutions
   hash <- Eff.liftEffect $ Sha256.hashString inputs
-  pure $ String.joinWith "__" [ prefix, PackageName.print manifest.name, Version.print manifest.version, Version.print compiler, Sha256.print hash ]
+  pure $ String.joinWith "__" [ PackageName.print manifest.name, Version.print manifest.version, Version.print compiler, Sha256.print hash ]
 
 -- | Errors that can occur when validating license consistency
 data LicenseValidationError = LicenseMismatch { manifest :: License, detected :: Array License }

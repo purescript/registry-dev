@@ -23,14 +23,13 @@ import Data.Codec.JSON.Record as CJ.Record
 import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.HTTP.Method (Method(..))
-import Data.Map as Map
 import Data.Time.Duration as Duration
-import Effect.Ref as Ref
 import Foreign.Object as Object
 import Iris.Effect (class Has, None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import JSON as JSON
+import Registry.App.Effect.Cache (class CacheKey, class FsEncodable, Cache)
 import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
@@ -84,10 +83,23 @@ getRefCommit address ref = Eff.call \(GitHub ops) -> ops.getRefCommit address re
 getCommitDate :: forall s. Has GitHub s => Address -> String -> Eff s GitHubError DateTime
 getCommitDate address commitSha = Eff.call \(GitHub ops) -> ops.getCommitDate address commitSha
 
-newtype CacheRef = CacheRef (Ref (Map String (Either GitHubError RequestResult)))
+type RequestResult = { modified :: DateTime, etag :: Maybe String, response :: JSON }
+
+newtype RequestKey = RequestKey GitHubRoute
+newtype CacheRef = CacheRef (Cache RequestKey (Either GitHubError RequestResult))
+
+instance CacheKey RequestKey (Either GitHubError RequestResult) where
+  keyId (RequestKey route) = "Request__" <> Octokit.printGitHubRoute route
+
+instance FsEncodable RequestKey (Either GitHubError RequestResult) where
+  encoding _ = Cache.json $ CJ.Common.either Octokit.githubErrorCodec $ CJ.named "RequestResult" $ CJ.Record.object
+    { etag: CJ.Common.maybe CJ.string
+    , modified: Internal.Codec.iso8601DateTime
+    , response: CJ.json
+    }
 
 newCacheRef :: forall m. MonadEffect m => m CacheRef
-newCacheRef = liftEffect $ CacheRef <$> Ref.new Map.empty
+newCacheRef = CacheRef <$> Cache.memory
 
 type GitHubEnv =
   { ref :: CacheRef
@@ -127,33 +139,22 @@ live env = do
 
 -- | Cache GET requests in memory with the filesystem as a fallback.
 request :: forall s a. Has Log s => GitHubEnv -> Request a -> Eff s GitHubError a
-request env@{ ref: CacheRef ref } githubRequest@{ route: route@(GitHubRoute method _ _), codec } = do
+request env@{ ref: CacheRef memory } githubRequest@{ route: route@(GitHubRoute method _ _), codec } = do
   let printedRoute = Octokit.printGitHubRoute route
   case method of
     GET | route /= Octokit.rateLimitRequest.route -> do
       now <- Eff.liftEffect nowUTC
       let
-        key = "Request__" <> printedRoute
-        entryCodec = CJ.Common.either Octokit.githubErrorCodec requestResultCodec
-        remember entry = Eff.liftEffect $ Ref.modify_ (Map.insert printedRoute entry) ref
-        delete = do
-          Eff.liftEffect $ Ref.modify_ (Map.delete printedRoute) ref
-          Cache.delete env.cache key
+        cache = Cache.layered memory (Cache.fs env.cache)
+        key = RequestKey route
+        delete = Cache.delete cache key
         store result = do
           let entry = result <#> \response -> { modified: now, etag: Nothing, response: CJ.encode codec response }
-          remember entry
-          Cache.putJson env.cache key entryCodec entry
+          Cache.put cache key entry
           either Eff.fail pure result
         fetch = Eff.attempt (requestWithBackoff env githubRequest) >>= store
 
-      entry <- Map.lookup printedRoute <$> Eff.liftEffect (Ref.read ref) >>= case _ of
-        Nothing -> do
-          fromDisk <- Cache.getJson env.cache key entryCodec
-          for_ fromDisk remember
-          pure fromDisk
-        cached -> pure cached
-
-      case entry of
+      Cache.get cache key >>= case _ of
         Nothing -> fetch
         Just (Left (APIError err)) | err.statusCode == 404 -> do
           Log.debug "Cached entry is a 404 error, not retrying..."
@@ -221,16 +222,3 @@ requestWithBackoff { octokit, githubApiUrl } githubRequest = do
     Retry.Rejected err -> do
       Log.debug $ "Request failed with error: " <> Octokit.printGitHubError err
       Eff.fail err
-
-type RequestResult =
-  { modified :: DateTime
-  , etag :: Maybe String
-  , response :: JSON
-  }
-
-requestResultCodec :: CJ.Codec RequestResult
-requestResultCodec = CJ.named "RequestResult" $ CJ.Record.object
-  { etag: CJ.Common.maybe CJ.string
-  , modified: Internal.Codec.iso8601DateTime
-  , response: CJ.json
-  }

@@ -24,6 +24,7 @@ import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import Node.Buffer as Buffer
 import Node.FS.Aff as FS.Aff
+import Registry.App.Effect.Cache (class CacheKey, class FsEncodable, Cache)
 import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
@@ -64,8 +65,13 @@ delete name version = Eff.call \(Storage ops) -> ops.delete name version
 query :: forall s. Has Storage s => PackageName -> Eff s String (Set Version)
 query name = Eff.call \(Storage ops) -> ops.query name
 
-cacheKey :: PackageName -> Version -> String
-cacheKey name version = PackageName.print name <> "-" <> Version.print version
+data Tarball = Tarball PackageName Version
+
+instance CacheKey Tarball Buffer where
+  keyId (Tarball name version) = PackageName.print name <> "-" <> Version.print version
+
+instance FsEncodable Tarball Buffer where
+  encoding _ = Cache.buffer
 
 formatPackagePath :: PackageName -> Version -> String
 formatPackagePath name version = Array.fold
@@ -105,7 +111,8 @@ connectS3 key space = do
 
 -- | Handle package storage using a remote S3 bucket.
 live :: forall s e. Has Log s => { s3 :: S3.SpaceKey, cache :: FilePath, s3ApiUrl :: URL, s3BucketUrl :: URL } -> Eff s e Storage
-live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
+live { s3: key, cache: dir, s3ApiUrl, s3BucketUrl } = do
+  let cache = Cache.fs dir
   services <- Eff.capture @Log
   pure $ Storage
     { query: \name -> Eff.provide services do
@@ -168,7 +175,7 @@ live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
               Eff.fail $ "Could not delete package " <> package <> " due to an error connecting to the storage backend."
             Right _ -> do
               Log.debug $ "Deleted release of " <> package <> " from S3 at the path " <> packagePath
-              Cache.delete cache (cacheKey name version)
+              Cache.delete cache (Tarball name version)
         else do
           Log.error $ packagePath <> " does not exist on S3 (available: " <> String.joinWith ", " published <> ")"
           Eff.fail $ "Could not delete " <> package <> " because it does not exist in the storage backend."
@@ -176,7 +183,8 @@ live { s3: key, cache, s3ApiUrl, s3BucketUrl } = do
 
 -- | A storage effect that reads from the registry but does not write to it.
 readOnly :: forall s e. Has Log s => { cache :: FilePath, s3ApiUrl :: URL } -> Eff s e Storage
-readOnly { cache, s3ApiUrl } = do
+readOnly { cache: dir, s3ApiUrl } = do
+  let cache = Cache.fs dir
   services <- Eff.capture @Log
   pure $ Storage
     { query: \_ -> Eff.fail "Cannot query in read-only mode."
@@ -191,23 +199,23 @@ readOnly { cache, s3ApiUrl } = do
             Eff.fail $ "Could not cache package " <> package <> " due to a file system error."
           Right buf ->
             pure buf
-        Cache.putBuffer cache (cacheKey name version) buffer
+        Cache.put cache (Tarball name version) buffer
 
     , delete: \name version -> Eff.provide services do
         let packageUrl = formatPackageUrl s3ApiUrl name version
         Log.warn $ "Requested deletion of " <> formatPackageVersion name version <> " from url " <> packageUrl <> " but this interpreter is read-only."
     }
 
-downloadPackage :: forall s. Has Log s => FilePath -> URL -> PackageName -> Version -> FilePath -> IntegrityCheck -> Eff s String Unit
+downloadPackage :: forall s. Has Log s => Cache Tarball Buffer -> URL -> PackageName -> Version -> FilePath -> IntegrityCheck -> Eff s String Unit
 downloadPackage cache s3ApiUrl name version path integrity = do
   let
     package = formatPackageVersion name version
-    key = cacheKey name version
+    key = Tarball name version
     downloadFresh = do
       buffer <- downloadS3 s3ApiUrl name version integrity
-      Cache.putBuffer cache key buffer
+      Cache.put cache key buffer
       pure buffer
-  buffer <- Cache.getBuffer cache key >>= case _ of
+  buffer <- Cache.get cache key >>= case _ of
     Nothing -> downloadFresh
     Just cached -> do
       archiveHash <- Eff.liftEffect $ Sha256.hashBuffer cached

@@ -9,6 +9,7 @@ import Test.Registry.App.CLI.Licensee as Test.CLI.Licensee
 import Test.Registry.App.CLI.Purs as Test.CLI.Purs
 import Test.Registry.App.CLI.PursVersions as Test.CLI.PursVersions
 import Test.Registry.App.CLI.Tar as Test.CLI.Tar
+import Test.Registry.App.Effect.Cache as Test.Effect.Cache
 import Test.Registry.App.Effect.PackageSets as Test.Effect.PackageSets
 import Test.Registry.App.Effect.Registry as Test.Effect.Registry
 import Test.Registry.App.GitHubIssue as Test.GitHubIssue
@@ -42,6 +43,7 @@ main = runSpecAndExitProcess' config [ consoleReporter ] do
     Spec.describe "PursVersions" Test.CLI.PursVersions.spec
 
   Spec.describe "Registry.App.Effect" do
+    Spec.describe "Cache" Test.Effect.Cache.spec
     Test.Effect.PackageSets.spec
     Spec.describe "Registry" Test.Effect.Registry.spec
 

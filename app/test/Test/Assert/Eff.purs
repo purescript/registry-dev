@@ -31,6 +31,7 @@ import Node.FS.Aff as FS.Aff
 import Node.Path as Path
 import Registry.App.API as API
 import Registry.App.CLI.Git as Git
+import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log(..))
 import Registry.App.Effect.Pursuit (Pursuit(..))
 import Registry.App.Effect.Registry (RegistryRead(..), RegistryWrite(..))
@@ -97,7 +98,8 @@ runPublishMock env action = do
       & storage env.storageDir env.failurePlan
       & source env.githubDir
       & pursuit env.metadata
-      & API.BuildCache env.workdir
+      & API.CompilerCache (Cache.fs env.workdir)
+      & API.PursGraphCache (Cache.fs env.workdir)
   Aff.catchError (runWith services action) \err -> do
     recorded <- liftEffect $ Ref.read logs
     Console.error $ String.joinWith "\n" recorded
