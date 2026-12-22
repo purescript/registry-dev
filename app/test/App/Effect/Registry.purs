@@ -2,6 +2,7 @@ module Test.Registry.App.Effect.Registry (spec) where
 
 import Registry.App.Prelude
 
+import Data.Array as Array
 import Data.Map as Map
 import Effect.Aff as Aff
 import Effect.Ref as Ref
@@ -16,6 +17,7 @@ import Registry.App.Effect.Log (Log(..))
 import Registry.App.Effect.Registry (WriteMode(..))
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Octokit as Octokit
 import Registry.Foreign.Tmp as Tmp
@@ -42,11 +44,11 @@ spec = do
         name = unsafePackageName "prelude"
         version = unsafeVersion "6.0.1"
         dependent = unsafePackageName "effect"
+        effect = unsafeManifest "effect" "4.0.0" [ Tuple "prelude" ">=6.0.0 <7.0.0" ]
         githubApiUrl = "http://127.0.0.1"
       for_
         [ unsafeManifest "prelude" "5.0.0" []
         , unsafeManifest "prelude" "6.0.1" []
-        , unsafeManifest "effect" "4.0.0" [ Tuple "prelude" ">=6.0.0 <7.0.0" ]
         ]
         \manifest -> ManifestIndex.insertIntoEntryFile dir manifest >>= Assert.shouldEqualRight unit
       now <- nowUTC
@@ -62,14 +64,19 @@ spec = do
         github <- Eff.provide (Environment.singleton logger) (GitHub.live { ref, cache: tmp, octokit, githubApiUrl })
         writer <- Eff.provide (reader & github & logger) (Registry.liveWrite env)
         Eff.provide (reader & writer) do
+          let dependants = Registry.readManifestSnapshot <#> \snapshot -> Array.fromFoldable (ManifestSnapshot.dependants snapshot name version)
+          before <- dependants
+          Registry.writeManifest effect
+          inserted <- dependants
           blocked <- Eff.attempt $ Registry.deleteManifest name version
           Registry.deleteManifest dependent (unsafeVersion "4.0.0")
+          removed <- dependants
           Registry.deleteManifest dependent (unsafeVersion "4.0.0")
           Registry.deleteManifest name version
           Registry.deleteManifest name version
           remaining <- Registry.readAllManifests
-          pure { blocked: not (isRight blocked), remaining: ManifestIndex.toArray remaining }
-      Assert.shouldEqualRight { blocked: true, remaining: [ unsafeManifest "prelude" "5.0.0" [] ] } result
+          pure { before, inserted, removed, blocked: not (isRight blocked), remaining: ManifestIndex.toArray remaining }
+      Assert.shouldEqualRight { before: [], inserted: [ effect ], removed: [], blocked: true, remaining: [ unsafeManifest "prelude" "5.0.0" [] ] } result
 
   -- A single-package read must not seed the cache with a singleton map that
   -- readAllMetadata would mistake for the complete set.

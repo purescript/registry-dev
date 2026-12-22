@@ -21,6 +21,7 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Registry (RegistryRead(..))
 import Registry.App.Effect.Storage (Download(..))
 import Registry.App.Iris.Aff as Iris
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.MatrixBuilder as MatrixBuilder
 import Registry.Foreign.FSExtra as FS.Extra
@@ -28,7 +29,7 @@ import Registry.Foreign.Tmp as Tmp
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Solver as Solver
-import Registry.Test.Assert.Eff (emptyRegistryRead, runBaseEffects, runRegistryMock)
+import Registry.Test.Assert.Eff (emptyRegistryRead, runBaseEffects)
 import Registry.Test.Fixtures as Fixtures
 import Registry.Test.Utils as Utils
 import Test.Registry.App.SQLite (withDatabaseAff)
@@ -96,37 +97,53 @@ spec = do
           { readAllMetadata = Eff.finally cleanup do
               void $ Deferred.complete started unit
               Time.sleep 60_000 $> Map.empty
-          , readAllManifests = Deferred.await started *> Eff.fail "invalid index"
+          , readManifestSnapshot = Deferred.await started *> Eff.fail "invalid index"
           }
       Eff.provide (Environment.singleton reader) (Eff.mapError MatrixBuilder.printSnapshotError $ void MatrixBuilder.readMatrixSnapshot)
     result `Assert.shouldEqual` Left "invalid index"
     liftEffect (Ref.read released) >>= Assert.shouldEqual true
 
   Spec.it "rejects an inconsistent snapshot through the typed failure channel" do
+    { solverData, metadata } <- liftEffect $ setup [ "0.15.10" ]
     let
-      { index, metadata } = setup [ "0.15.10" ]
       RegistryRead reads = emptyRegistryRead
       reader = RegistryRead reads
         { readAllMetadata = pure (Map.delete preludeName metadata)
-        , readAllManifests = pure index
+        , readManifestSnapshot = pure solverData.snapshot.manifests
         }
     result <- Iris.toAff $ Eff.provide (Environment.singleton reader) MatrixBuilder.readMatrixSnapshot
     case result of
       Left (MatrixBuilder.MissingMetadata name) -> PackageName.print name `Assert.shouldEqual` "prelude"
       _ -> Assert.fail "Expected MissingMetadata for prelude"
 
+  Spec.it "matches a fresh solver index after metadata changes and compiler upgrades" do
+    { solverData, index, metadata } <- liftEffect $ setup [ "0.15.10" ]
+    let
+      manifests = solverData.snapshot.manifests
+      changed = Map.update (Just <<< addCompiler (Utils.unsafeVersion "4.0.0") compiler_0_15_11) effectName metadata
+      removed = Map.update (\(Metadata m) -> Just $ Metadata m { published = Map.empty }) preludeName changed
+      check versions current = do
+        actual <- liftEffect $ ManifestSnapshot.compilerIndex manifests versions current
+        unless (actual == Right (Solver.buildCompilerIndex versions index current)) do
+          Assert.fail "Incremental compiler index disagreed with a full rebuild."
+    check allCompilers metadata
+    check allCompilers changed
+    check allCompilers removed
+    check allCompilers metadata
+    check (NonEmptyArray.cons (Utils.unsafeVersion "0.15.9") allCompilers) metadata
+
   Spec.describe "solveDependantsForCompiler" do
     Spec.it "cascades to dependant for a new compiler" do
-      let { solverData, index, metadata } = setup [ "0.15.10" ]
-      result <- runSolver solverData index metadata
+      { solverData } <- liftEffect $ setup [ "0.15.10" ]
+      result <- runSolver solverData
       let names = Set.map _.name result
       unless (Set.member effectName names) do
         Assert.fail $ "Expected cascade to effect, but got: "
           <> show (Set.map PackageName.print names)
 
     Spec.it "skips dependant already tested with this compiler" do
-      let { solverData, index, metadata } = setup [ "0.15.10", "0.15.11" ]
-      result <- runSolver solverData index metadata
+      { solverData } <- liftEffect $ setup [ "0.15.10", "0.15.11" ]
+      result <- runSolver solverData
       unless (Set.isEmpty result) do
         Assert.fail "Expected empty result set when compiler already tested"
 
@@ -166,19 +183,17 @@ spec = do
           ]
 
       metadataRef <- liftEffect $ Ref.new initMetadata
-      indexRef <- liftEffect $ Ref.new cascadeIndex
+      manifests <- liftEffect $ ManifestSnapshot.fromIndex cascadeIndex
 
       let
         step name version dependencies = do
           -- Simulate runMatrixJob completing: add 0.15.11 to metadata
           liftEffect $ addCompilerToMetadata metadataRef name version compiler_0_15_11
-          -- Rebuild CompilerIndex from current metadata (as JobExecutor does)
           currentMetadata <- liftEffect $ Ref.read metadataRef
-          let compilerIndex = Solver.buildCompilerIndex allCompilers cascadeIndex currentMetadata
-          let snapshot = { compilerIndex, manifestIndex: cascadeIndex, metadata: currentMetadata, compilers: allCompilers }
+          compilerIndex <- unsafeFromRight <$> liftEffect (ManifestSnapshot.compilerIndex manifests allCompilers currentMetadata)
+          let snapshot = { compilerIndex, manifests, metadata: currentMetadata, compilers: allCompilers }
           let solverData = { snapshot, compiler: compiler_0_15_11, name, version, dependencies }
-          runRegistryMock metadataRef indexRef
-            $ MatrixBuilder.solveDependantsForCompiler solverData (const $ pure unit)
+          runSolver solverData
 
       -- Wave 0: leaves complete
       -- prelude@5.0.0 -> should find leaf-dep@4.0.0 (prelude >=4.0.0 <6.0.0 includes 5.0.0)
@@ -215,14 +230,15 @@ spec = do
           <> show (Set.map PackageName.print r5Names)
 
     Spec.it "preserves queued plans on interruption and resumes without duplicates" do
+      initial <- liftEffect $ setup [ "0.15.10" ]
+      let index = Utils.fromRight "Invalid test index" $ ManifestIndex.insert ManifestIndex.ConsiderRanges leafDep6Manifest initial.index
+      manifests <- liftEffect $ ManifestSnapshot.fromIndex index
       let
-        initial = setup [ "0.15.10" ]
-        index = Utils.fromRight "Invalid test index" $ ManifestIndex.insert ManifestIndex.ConsiderRanges leafDep6Manifest initial.index
         metadata = Map.union initial.metadata $ Map.fromFoldable
           [ Utils.unsafeMetadata "leaf-dep" [ Tuple "6.0.0" [ "0.15.10" ] ] ]
         compiler12 = Utils.unsafeVersion "0.15.12"
         compilers = Utils.unsafeNonEmptyArray [ compiler_0_15_10, compiler_0_15_11, compiler12 ]
-        snapshot = { compilerIndex: Solver.buildCompilerIndex compilers index metadata, manifestIndex: index, metadata, compilers }
+        snapshot = { compilerIndex: Solver.buildCompilerIndex compilers index metadata, manifests, metadata, compilers }
         solverData = initial.solverData { snapshot = snapshot }
         expected name version compiler resolutions = { name, version, compiler, resolutions }
         cases =
@@ -254,7 +270,7 @@ spec = do
         Assert.shouldEqual (Array.length partial.jobs) 1
         -- A retry must retain the original job, enqueue the remaining plan,
         -- and preserve the compiler and complete dependency resolutions.
-        void $ runBaseEffects $ solve solverData enqueue
+        runBaseEffects $ solve solverData enqueue
         complete <- queued
         let
           actual = Array.mapMaybe
@@ -305,7 +321,9 @@ spec = do
         ]
 
       compilerIndex = Solver.buildCompilerIndex allCompilers index metadata
-      snapshot = { compilerIndex, manifestIndex: index, metadata, compilers: allCompilers }
+    manifests <- ManifestSnapshot.fromIndex index
+    let
+      snapshot = { compilerIndex, manifests, metadata, compilers: allCompilers }
 
       solverData =
         { snapshot
@@ -315,7 +333,7 @@ spec = do
         , dependencies: Map.empty
         }
 
-    { solverData, index, metadata }
+    pure { solverData, index, metadata }
 
   -- Cascade test: package graph with transitive version conflict
   leafDepName = Utils.unsafePackageName "leaf-dep"
@@ -357,8 +375,8 @@ spec = do
         m.published
     }
 
-  runSolver solverData index metadata = liftAff do
-    indexRef <- liftEffect $ Ref.new index
-    metadataRef <- liftEffect $ Ref.new metadata
-    runRegistryMock metadataRef indexRef
-      $ MatrixBuilder.solveDependantsForCompiler solverData (const $ pure unit)
+  runSolver solverData = liftAff do
+    emitted <- liftEffect $ Ref.new Set.empty
+    runBaseEffects $ MatrixBuilder.solveDependantsForCompiler solverData \plan ->
+      Eff.liftEffect $ Ref.modify_ (Set.insert plan) emitted
+    liftEffect $ Ref.read emitted

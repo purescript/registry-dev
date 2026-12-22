@@ -3,6 +3,7 @@ module Registry.App.Effect.Registry
   ( RegistryRead(..)
   , RegistryWrite(..)
   , readManifest
+  , readManifestSnapshot
   , readAllManifests
   , readMetadata
   , readAllMetadata
@@ -69,6 +70,8 @@ import Registry.App.Iris.Aff as Iris
 import Registry.App.Legacy.PackageSet (PscTag(..))
 import Registry.App.Legacy.PackageSet as Legacy.PackageSet
 import Registry.App.Legacy.Types (legacyPackageSetCodec)
+import Registry.App.ManifestSnapshot (ManifestSnapshot)
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.Constants as Constants
 import Registry.Foreign.FastGlob as FastGlob
 import Registry.Foreign.Octokit (Address)
@@ -85,7 +88,7 @@ import Safe.Coerce (coerce)
 
 newtype RegistryRead = RegistryRead
   { readManifest :: PackageName -> Version -> Eff None String (Maybe Manifest)
-  , readAllManifests :: Eff None String ManifestIndex
+  , readManifestSnapshot :: Eff None String ManifestSnapshot
   , readMetadata :: PackageName -> Eff None String (Maybe Metadata)
   , readAllMetadata :: Eff None String (Map PackageName Metadata)
   , readLatestPackageSet :: Eff None String (Maybe PackageSet)
@@ -113,7 +116,10 @@ deleteManifest name version = Eff.call \(RegistryWrite ops) -> ops.deleteManifes
 
 -- | Read the entire manifest index
 readAllManifests :: forall s. Has RegistryRead s => Eff s String ManifestIndex
-readAllManifests = Eff.call \(RegistryRead ops) -> ops.readAllManifests
+readAllManifests = ManifestSnapshot.index <$> readManifestSnapshot
+
+readManifestSnapshot :: forall s. Has RegistryRead s => Eff s String ManifestSnapshot
+readManifestSnapshot = Eff.call \(RegistryRead ops) -> ops.readManifestSnapshot
 
 -- | Read the registry metadata for a package
 readMetadata :: forall s. Has RegistryRead s => PackageName -> Eff s String (Maybe Metadata)
@@ -142,7 +148,7 @@ mirrorPackageSet set = Eff.call \(RegistryWrite ops) -> ops.mirrorPackageSet set
 -- | The read and write services share complete snapshots of the two checkouts.
 newtype CacheRef = CacheRef
   ( Family
-      ( allManifests :: Maybe ManifestIndex
+      ( allManifests :: Maybe ManifestSnapshot
       , allMetadata :: Maybe (Map PackageName Metadata)
       )
   )
@@ -307,7 +313,7 @@ liveRead env = do
   services <- Eff.capture @Log
   pure $ RegistryRead
     { readManifest: \name version -> Eff.provide services (loadManifest name version)
-    , readAllManifests: Eff.provide services loadManifests
+    , readManifestSnapshot: Eff.provide services loadManifests
     , readMetadata: \name -> Eff.provide services (loadMetadata name)
     , readAllMetadata: Eff.provide services loadAllMetadata
     , readLatestPackageSet: Eff.provide services loadLatestPackageSet
@@ -317,7 +323,7 @@ liveRead env = do
 
   loadManifest name version = do
     let formatted = formatPackageVersion name version
-    index <- loadManifests
+    index <- ManifestSnapshot.index <$> loadManifests
     let manifest = ManifestIndex.lookup name version index
     when (isNothing manifest) do
       Log.debug $ "Did not find manifest for " <> formatted <> " in memory cache or local registry repo checkout."
@@ -327,9 +333,9 @@ liveRead env = do
     let
       refreshIndex = do
         let indexPath = repoPath env ManifestIndexRepo
-        index <- readManifestIndexFromDisk indexPath
-        Cache.put cache manifestsKey index
-        pure index
+        snapshot <- readManifestIndexFromDisk indexPath >>= Eff.liftEffect <<< ManifestSnapshot.fromIndex
+        Cache.put cache manifestsKey snapshot
+        pure snapshot
 
     result <- Eff.mapError (append "Could not read manifests because the manifest index repo could not be checked: ") (pull env ManifestIndexRepo)
     case result of
@@ -470,7 +476,7 @@ liveWrite env = do
         case result of
           Git.NoChange -> Log.info "Did not commit manifest because it did not change."
           Git.Changed -> Log.info "Wrote and committed manifest."
-        Cache.put cache manifestsKey updated
+        Eff.liftEffect (ManifestSnapshot.fromIndex updated) >>= Cache.put cache manifestsKey
 
   removeManifest name version = do
     let formatted = formatPackageVersion name version
@@ -498,7 +504,7 @@ liveWrite env = do
           case commitResult of
             Git.NoChange -> Log.info "Did not commit manifest because it already didn't exist."
             Git.Changed -> Log.info "Wrote and committed manifest."
-          Cache.put cache manifestsKey updated
+          Eff.liftEffect (ManifestSnapshot.fromIndex updated) >>= Cache.put cache manifestsKey
 
   resumeManifestRemoval index name version = do
     let

@@ -35,6 +35,7 @@ package:
     - js-fetch
     - js-promise-aff
     - json
+    - lazy
     - lists
     - maybe
     - newtype

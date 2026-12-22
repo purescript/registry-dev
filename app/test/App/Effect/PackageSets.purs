@@ -18,6 +18,7 @@ import Registry.App.Effect.PackageSets as PackageSets
 import Registry.App.Effect.Registry (RegistryRead(..))
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Tmp as Tmp
 import Registry.ManifestIndex as ManifestIndex
@@ -69,7 +70,7 @@ spec = do
           , Utils.unsafeMetadata "unsafe-coerce" [ Tuple "6.0.0" [ "0.15.2" ] ]
           ]
         RegistryRead ops = Test.Eff.emptyRegistryRead
-        registry = RegistryRead ops { readAllManifests = pure index, readMetadata = \name -> pure $ Map.lookup name metadata }
+        registry = RegistryRead ops { readManifestSnapshot = Eff.liftEffect (ManifestSnapshot.fromIndex index), readMetadata = \name -> pure $ Map.lookup name metadata }
         dirtyOutput = Path.concat [ tmp, "output", "partial-build" ]
         download = Storage.Download \_ version path _ -> do
           let source = if version == broken then tmp else Path.concat [ "app", "fixtures", "registry-storage" ]

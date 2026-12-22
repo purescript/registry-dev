@@ -21,7 +21,7 @@ import Registry.API.V1 as V1
 import Registry.App.API (LicenseValidationError(..), validateLicense)
 import Registry.App.API as API
 import Registry.App.Effect.Pursuit as Pursuit
-import Registry.App.Effect.Registry (RegistryRead)
+import Registry.App.Effect.Registry (RegistryRead(..))
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Effect.Storage (Storage)
 import Registry.App.Effect.Storage as Storage
@@ -166,6 +166,21 @@ spec = do
         API.resumePublish env.dhallTypes effectPublishArgs >>= case _ of
           { disposition: V1.AlreadyPublished, matrix: Just plan } | plan.version == version && Just plan.compiler == effectPublishArgs.compiler -> pure unit
           _ -> Eff.fail "Expected a reset job to resume scheduling for the published version."
+
+    Spec.it "checks a supplied build plan without reading the entire registry" \env -> do
+      let
+        supplied version = effectPublishArgs
+          { resolutions = Just $ Map.singleton (Utils.unsafePackageName "prelude") (Utils.unsafeVersion version) }
+        noSnapshot (RegistryRead ops) = RegistryRead ops
+          { readAllMetadata = Eff.fail "Unexpected metadata scan"
+          , readManifestSnapshot = Eff.fail "Unexpected manifest scan"
+          }
+      Test.Eff.runPublishMock env $ Eff.local noSnapshot do
+        Eff.attempt (API.publish env.dhallTypes (supplied "6.0.2")) >>= case _ of
+          Left err | String.contains (Pattern "6.0.2 not found in metadata for prelude") err -> pure unit
+          _ -> Eff.fail "Expected an unknown dependency version to fail before installation."
+        void $ API.publish env.dhallTypes (supplied "6.0.1")
+        assertPublicationState effectName effectVersion { storage: true, metadata: true, manifest: true }
 
     Spec.it "rechecks changed source under the same ref and version" \env -> do
       Test.Eff.runPublishMock env do

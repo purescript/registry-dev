@@ -4,7 +4,6 @@ module Registry.Test.Assert.Eff
   , emptyRegistryRead
   , emptyStorage
   , runBaseEffects
-  , runRegistryMock
   , runPublishMock
   ) where
 
@@ -39,6 +38,7 @@ import Registry.App.Effect.Source (FetchError(..), Source(..))
 import Registry.App.Effect.Storage (Storage(..))
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
@@ -53,11 +53,6 @@ runWith services action = do
 
 runBaseEffects :: forall a. Eff Log String a -> Aff a
 runBaseEffects = runWith (Environment.singleton (mempty :: Log))
-
-runRegistryMock :: forall a. Ref (Map PackageName Metadata) -> Ref ManifestIndex -> Eff (Log & RegistryRead & RegistryWrite) String a -> Aff a
-runRegistryMock metadata index action = do
-  failurePlan <- liftEffect $ Ref.new []
-  runWith ((mempty :: Log) & registryRead metadata index & registryWrite metadata index failurePlan) action
 
 -- | Matching services consume failures from the front of the plan. Retries
 -- | share the registry refs, stored tarballs and production build cache.
@@ -115,7 +110,7 @@ runPublishMock env action = do
 emptyRegistryRead :: RegistryRead
 emptyRegistryRead = RegistryRead
   { readManifest: \_ _ -> Eff.fail "Unexpected readManifest"
-  , readAllManifests: Eff.fail "Unexpected readAllManifests"
+  , readManifestSnapshot: Eff.fail "Unexpected readManifestSnapshot"
   , readMetadata: \_ -> Eff.fail "Unexpected readMetadata"
   , readAllMetadata: Eff.fail "Unexpected readAllMetadata"
   , readLatestPackageSet: Eff.fail "Unexpected readLatestPackageSet"
@@ -134,7 +129,7 @@ registryRead metadata index = do
   let RegistryRead ops = emptyRegistryRead
   RegistryRead ops
     { readManifest = \name version -> ManifestIndex.lookup name version <$> Eff.liftEffect (Ref.read index)
-    , readAllManifests = Eff.liftEffect (Ref.read index)
+    , readManifestSnapshot = Eff.liftEffect (Ref.read index >>= ManifestSnapshot.fromIndex)
     , readMetadata = \name -> Map.lookup name <$> Eff.liftEffect (Ref.read metadata)
     , readAllMetadata = Eff.liftEffect (Ref.read metadata)
     }

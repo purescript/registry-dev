@@ -166,7 +166,7 @@ executeJob dhallTypes owner = case _ of
 
     snapshot <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
     let solverData = { compiler: details.compilerVersion, name: packageName, version: packageVersion, dependencies, snapshot }
-    void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
+    MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
     pure Nothing
   PackageSetJob payload -> API.packageSetUpdate payload $> Nothing
 
@@ -180,8 +180,8 @@ executePublishJob dhallTypes jobId payload@{ name } = do
   for_ result.matrix \{ compiler, dependencies, version } -> do
     snapshot <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
     let solverData = { compiler, name, version, dependencies, snapshot }
-    void $ MatrixBuilder.solveForAllCompilers solverData enqueueMatrixJob
-    void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
+    MatrixBuilder.solveForAllCompilers solverData enqueueMatrixJob
+    MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
   pure result.disposition
 
 enqueueMatrixJob :: forall s e. Has (Db & Log) s => MatrixSolverResult -> Eff s e Unit

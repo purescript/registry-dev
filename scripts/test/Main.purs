@@ -11,6 +11,7 @@ import Iris.Effect.Eff as Eff
 import Registry.App.Effect.Log (Log(..))
 import Registry.App.Effect.Registry (RegistryRead(..))
 import Registry.App.Iris.Aff as Iris
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.ManifestIndex as ManifestIndex
 import Registry.Scripts.PackageSetUpdater as Updater
 import Registry.Test.Utils as Utils
@@ -39,7 +40,7 @@ main = runSpecAndExitProcess [ consoleReporter ] $ Spec.describe "PackageSetUpda
           , Utils.unsafeMetadata "unchanged" [ release "1.0.0" ]
           , Utils.unsafeMetadata "missing" [ release "1.0.0" ]
           ]
-      , readAllManifests: pure $ unsafeFromRight $ ManifestIndex.insert ManifestIndex.IgnoreRanges
+      , readManifestSnapshot: Eff.liftEffect $ ManifestSnapshot.fromIndex $ unsafeFromRight $ ManifestIndex.insert ManifestIndex.IgnoreRanges
           (Utils.unsafeManifest "candidate" "2.0.0" [])
           ManifestIndex.empty
       }
@@ -57,7 +58,7 @@ main = runSpecAndExitProcess [ consoleReporter ] $ Spec.describe "PackageSetUpda
 
   Spec.it "skips the manifest index when all uploads are older than 24 hours" do
     { result, messages } <- dryRun "2024-01-02T00:00:00.001Z" $ RegistryRead reads
-      { readAllManifests = Eff.fail "unexpected index read" }
+      { readManifestSnapshot = Eff.fail "unexpected index read" }
     result `shouldEqual` Right unit
     Array.last messages `shouldEqual` Just "No new packages for package set update."
 

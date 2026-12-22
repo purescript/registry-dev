@@ -61,7 +61,6 @@ import Registry.App.CLI.Licensee as Licensee
 import Registry.App.CLI.Process as Process
 import Registry.App.CLI.Purs (CompilerFailure(..))
 import Registry.App.CLI.Purs as Purs
-import Registry.App.CLI.PursVersions as PursVersions
 import Registry.App.CLI.Tar as Tar
 import Registry.App.Effect.Cache (class CacheKey, class FsEncodable, Cache)
 import Registry.App.Effect.Cache as Cache
@@ -104,7 +103,6 @@ import Registry.PursGraph (ModuleName(..))
 import Registry.PursGraph as PursGraph
 import Registry.Range as Range
 import Registry.Sha256 as Sha256
-import Registry.Solver (CompilerIndex)
 import Registry.Solver as Solver
 import Registry.Version as Version
 
@@ -337,56 +335,39 @@ type PublishResult =
   , matrix :: Maybe PublishedPackage
   }
 
--- | Resolve both compiler and resolutions for a publish operation.
--- | Will come up with some sort of plan if not provided with a compiler and/or resolutions.
+-- | A supplied plan only needs integrity checks at install time. For a solved
+-- | plan, use the same metadata for solving and checking the tarballs.
 resolveCompilerAndDeps
   :: forall s
-   . Has Log s
-  => CompilerIndex
-  -> Manifest
+   . Has (RegistryRead & Log) s
+  => Manifest
   -> Maybe Version -- payload.compiler
   -> Maybe (Map PackageName Version) -- payload.resolutions
-  -> Eff s String { compiler :: Version, resolutions :: Map PackageName Version }
-resolveCompilerAndDeps compilerIndex manifest@(Manifest { dependencies }) maybeCompiler maybeResolutions = do
+  -> Eff s String
+       { compiler :: Version
+       , resolutions :: Map PackageName Version
+       , buildPlan :: Eff s String (Map PackageName MatrixBuilder.BuildPlanEntry)
+       }
+resolveCompilerAndDeps manifest@(Manifest { dependencies }) maybeCompiler maybeResolutions = do
   Log.debug "Resolving compiler and dependencies..."
-  case maybeCompiler of
-    -- if we have a compiler we can worry about the rest of the build plan
-    Just compiler -> do
-      Log.debug $ "Using provided compiler " <> Version.print compiler
-      resolutions <- case maybeResolutions of
-        -- resolutions are provided so we just check them over
-        Just provided -> do
-          validateResolutions manifest provided
-          pure provided
-        -- no resolutions, invoke the solver with the compiler + dependencies
-        Nothing ->
+  for_ maybeResolutions (validateResolutions manifest)
+  case maybeCompiler, maybeResolutions of
+    Just compiler, Just resolutions ->
+      pure { compiler, resolutions, buildPlan: MatrixBuilder.resolutionsToBuildPlan Registry.readMetadata resolutions }
+    _, _ -> do
+      { compilerIndex, metadata, compilers } <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
+      Tuple compiler resolutions <- case maybeCompiler of
+        Just compiler ->
           case Operation.Validation.validateDependenciesSolve compiler manifest compilerIndex of
             Left errors -> Eff.fail $ formatSolverErrors errors
-            Right resolutions -> pure resolutions
-      pure { compiler, resolutions }
-
-    -- no compiler provided, we can figure it out. We only need one for publishing anyways
-    Nothing -> do
-      Log.debug "No compiler provided, solving for compiler and resolutions"
-      -- If resolutions are provided, validate them against the manifest first
-      for_ maybeResolutions \provided -> validateResolutions manifest provided
-      let deps = maybe dependencies (map Range.exact) maybeResolutions
-      Tuple compiler resolutions <- do
-        allCompilers <- PursVersions.pursVersions
-        let
-          -- we pass in all compilers so the solver can pick one
-          allCompilersRange = Range.mk
-            (NonEmptyArray.head allCompilers)
-            (Version.bumpPatch (NonEmptyArray.last allCompilers))
-        case allCompilersRange of
-          Nothing -> Eff.fail "Could not construct compiler range"
-          Just range ->
-            case Solver.solveWithCompiler range compilerIndex deps of
-              Left errors -> Eff.fail $ formatSolverErrors errors
-              Right result -> pure result
-
-      Log.info $ "Discovered compiler " <> Version.print compiler
-      pure { compiler, resolutions }
+            Right resolutions -> pure $ Tuple compiler resolutions
+        Nothing -> do
+          let deps = maybe dependencies (map Range.exact) maybeResolutions
+          case Range.mk (NonEmptyArray.head compilers) (Version.bumpPatch (NonEmptyArray.last compilers)) of
+            Nothing -> Eff.fail "Could not construct compiler range"
+            Just range -> either (Eff.fail <<< formatSolverErrors) pure (Solver.solveWithCompiler range compilerIndex deps)
+      let readMetadata name = pure $ Map.lookup name metadata
+      pure { compiler, resolutions, buildPlan: MatrixBuilder.resolutionsToBuildPlan readMetadata resolutions }
   where
   formatSolverErrors errors = String.joinWith "\n"
     [ "Could not produce valid dependencies for manifest."
@@ -722,18 +703,18 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
 
   -- Resolve compiler and resolutions. If compiler was not provided,
   -- discover a compatible compiler based on dependencies.
-  { compiler, resolutions: validatedResolutions } <- case existingPursuitUrl, existingPublishedVersion of
+  { compiler, resolutions: validatedResolutions, buildPlan } <- case existingPursuitUrl, existingPublishedVersion of
     -- A complete prior publication has already had its build plan validated.
     -- Reuse its recorded compiler so idempotent requests cannot fail because
     -- today's solver state differs from the state at publication time.
     Just _, Just info -> pure
       { compiler: NonEmptyArray.head info.compilers
       , resolutions: Map.empty
+      , buildPlan: pure Map.empty
       }
     _, _ -> do
       Log.info "Verifying the package build plan..."
-      { compilerIndex } <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
-      resolveCompilerAndDeps compilerIndex (Manifest receivedManifest) payload.compiler payload.resolutions
+      resolveCompilerAndDeps (Manifest receivedManifest) payload.compiler payload.resolutions
   Log.info $ "Using compiler " <> Version.print compiler
 
   -- Validate PureScript module names now that we know the compiler.
@@ -809,8 +790,7 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
         , "uploaded to Pursuit. Retrying Pursuit publishing..."
         ]
       let installedResolutions = Path.concat [ tmp, ".registry" ]
-      buildPlan <- MatrixBuilder.resolutionsToBuildPlan validatedResolutions
-      MatrixBuilder.installBuildPlan buildPlan installedResolutions
+      buildPlan >>= flip MatrixBuilder.installBuildPlan installedResolutions
       compilationResult <- Purs.compile
         { globs: [ "src/**/*.purs", Path.concat [ installedResolutions, "*/src/**/*.purs" ] ]
         , profile: Purs.PackageBuild
@@ -845,8 +825,7 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
       -- manifest as needed, but we defer compilation until after this check
       -- in case the package manifest and resolutions are adjusted.
       let installedResolutions = Path.concat [ tmp, ".registry" ]
-      buildPlan <- MatrixBuilder.resolutionsToBuildPlan validatedResolutions
-      MatrixBuilder.installBuildPlan buildPlan installedResolutions
+      buildPlan >>= flip MatrixBuilder.installBuildPlan installedResolutions
 
       let srcGlobs = Path.concat [ downloadedPackage, "src", "**", "*.purs" ]
       let depGlobs = Path.concat [ installedResolutions, "*", "src", "**", "*.purs" ]

@@ -45,9 +45,9 @@ import Registry.App.Effect.Storage (Download)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
 import Registry.App.Iris.Temp as Temp
+import Registry.App.ManifestSnapshot (ManifestSnapshot)
+import Registry.App.ManifestSnapshot as ManifestSnapshot
 import Registry.Foreign.FSExtra as FS.Extra
-import Registry.ManifestIndex (ManifestIndex)
-import Registry.ManifestIndex as ManifestIndex
 import Registry.Metadata as Metadata
 import Registry.PackageName as PackageName
 import Registry.Range as Range
@@ -58,7 +58,7 @@ import Registry.Version as Version
 runMatrixJob :: forall s. Has (RegistryRead & RegistryWrite & Download & Log) s => MatrixJobData -> Eff s String (Map PackageName Range)
 runMatrixJob { compilerVersion, packageName, packageVersion, payload: buildPlan } = do
   -- Read metadata to get integrity info for each package in the build plan
-  buildPlanWithIntegrity <- resolutionsToBuildPlan
+  buildPlanWithIntegrity <- resolutionsToBuildPlan Registry.readMetadata
     (Map.insert packageName packageVersion buildPlan)
 
   result <- Temp.withTempDir \workdir -> do
@@ -109,7 +109,7 @@ runMatrixJob { compilerVersion, packageName, packageVersion, payload: buildPlan 
 -- | Read once per scheduling pass, after the package metadata has been updated.
 type MatrixSnapshot =
   { compilerIndex :: Solver.CompilerIndex
-  , manifestIndex :: ManifestIndex
+  , manifests :: ManifestSnapshot
   , metadata :: Map PackageName Metadata
   , compilers :: NonEmptyArray Version
   }
@@ -124,14 +124,14 @@ printSnapshotError = case _ of
 -- Pull the two checkouts concurrently, then check the solver's precondition.
 readMatrixSnapshot :: forall s. Has RegistryRead s => Eff s SnapshotError MatrixSnapshot
 readMatrixSnapshot = do
-  { metadata, manifestIndex, compilers } <- Eff.mapError SnapshotReadFailed $ Parallel.sequential ado
+  { metadata, manifests, compilers } <- Eff.mapError SnapshotReadFailed $ Parallel.sequential ado
     metadata <- Parallel.parallel Registry.readAllMetadata
-    manifestIndex <- Parallel.parallel Registry.readAllManifests
+    manifests <- Parallel.parallel Registry.readManifestSnapshot
     compilers <- Parallel.parallel PursVersions.pursVersions
-    in { metadata, manifestIndex, compilers }
-  forWithIndex_ (ManifestIndex.toMap manifestIndex) \name _ ->
-    unless (Map.member name metadata) $ Eff.fail (MissingMetadata name)
-  pure { compilerIndex: Solver.buildCompilerIndex compilers manifestIndex metadata, manifestIndex, metadata, compilers }
+    in { metadata, manifests, compilers }
+  result <- Eff.liftEffect $ ManifestSnapshot.compilerIndex manifests compilers metadata
+  compilerIndex <- either (Eff.fail <<< MissingMetadata) pure result
+  pure { compilerIndex, manifests, metadata, compilers }
 
 -- | A build plan entry with integrity information for verification.
 type BuildPlanEntry = { version :: Version, hash :: Sha256, bytes :: Number }
@@ -173,11 +173,10 @@ installBuildPlan resolutions dependenciesDir = do
     Log.debug $ "Installed " <> formatPackageVersion name version
 
 -- | Convert resolutions (Map PackageName Version) to build plan entries using metadata.
--- | Fetches metadata for each package as needed.
-resolutionsToBuildPlan :: forall s. Has RegistryRead s => Map PackageName Version -> Eff s String (Map PackageName BuildPlanEntry)
-resolutionsToBuildPlan resolutions =
+resolutionsToBuildPlan :: forall s. (PackageName -> Eff s String (Maybe Metadata)) -> Map PackageName Version -> Eff s String (Map PackageName BuildPlanEntry)
+resolutionsToBuildPlan readMetadata resolutions =
   forWithIndex resolutions \name version -> do
-    maybeMetadata <- Registry.readMetadata name
+    maybeMetadata <- readMetadata name
     case maybeMetadata of
       Nothing -> Eff.fail $ "No metadata found for package " <> PackageName.print name
       Just (Metadata meta) -> case Map.lookup version meta.published of
@@ -220,33 +219,26 @@ type MatrixSolverResult =
   }
 
 -- | Takes a callback to persist each plan as it's solved
-solveForAllCompilers :: forall s. Has Log s => MatrixSolverData -> (MatrixSolverResult -> Eff s String Unit) -> Eff s String (Set MatrixSolverResult)
+solveForAllCompilers :: forall s. Has Log s => MatrixSolverData -> (MatrixSolverResult -> Eff s String Unit) -> Eff s String Unit
 solveForAllCompilers solverData@{ compiler, snapshot } emit = do
-  -- remove the compiler we tested with from the set of all of them
-  let compilers = Array.filter (_ /= compiler) $ NonEmptyArray.toArray snapshot.compilers
-  newJobs <- for compilers \target -> do
+  for_ snapshot.compilers \target -> when (target /= compiler) do
     result <- trySolveForCompiler (solverData { compiler = target })
     for_ result emit
-    pure result
-  pure $ Set.fromFoldable $ Array.catMaybes newJobs
 
-solveDependantsForCompiler :: forall s. Has Log s => MatrixSolverData -> (MatrixSolverResult -> Eff s String Unit) -> Eff s String (Set MatrixSolverResult)
+solveDependantsForCompiler :: forall s. Has Log s => MatrixSolverData -> (MatrixSolverResult -> Eff s String Unit) -> Eff s String Unit
 solveDependantsForCompiler { snapshot, name, version, compiler } emit = do
-  let seed = Tuple name version
-  let manifests = ManifestIndex.toSortedArray ManifestIndex.ConsiderRanges snapshot.manifestIndex
-  { results, visited } <- go manifests (Set.singleton seed) name version
+  { solved, visited } <- go { visited: Set.singleton (Tuple name version), solved: 0 } name version
   Log.info $ Array.fold
     [ "Cascade from "
     , PackageName.print name
     , "@"
     , Version.print version
     , ": "
-    , show (Set.size results)
+    , show solved
     , " solved out of "
     , show (Set.size visited - 1)
     , " dependants visited"
     ]
-  pure results
   where
   -- Recursively find packages to enqueue. Trivially this includes direct
   -- dependants, but we need more than that: when a direct dependant is already
@@ -259,40 +251,35 @@ solveDependantsForCompiler { snapshot, name, version, compiler } emit = do
   -- never be retriggered.
   -- With this recursive propagation, when C@new completes we cascade through
   -- B (already compiled) and reach A, allowing for a plan to resolve.
-  go manifests visited pkgName pkgVersion = do
-    let
-      dependentManifests = Array.filter
-        (\(Manifest manifest) -> maybe false (flip Range.includes pkgVersion) $ Map.lookup pkgName manifest.dependencies)
-        manifests
-    foldM (processManifest manifests) { visited, results: Set.empty } dependentManifests
+  go acc pkgName pkgVersion =
+    foldM processManifest acc (ManifestSnapshot.dependants snapshot.manifests pkgName pkgVersion)
 
-  processManifest manifests acc (Manifest manifest) = do
+  processManifest acc (Manifest manifest) = do
     let pv = Tuple manifest.name manifest.version
     if Set.member pv acc.visited then
       pure acc
     else do
-      let newVisited = Set.insert pv acc.visited
+      let next = acc { visited = Set.insert pv acc.visited }
       case Map.lookup manifest.name snapshot.metadata of
         Nothing -> do
           Log.warn $ "No metadata for dependant " <> PackageName.print manifest.name <> ", skipping"
-          pure { visited: newVisited, results: acc.results }
+          pure next
         Just metadata ->
           case Map.lookup manifest.version (un Metadata metadata).published of
             Nothing -> do
               Log.warn $ "Dependant " <> PackageName.print manifest.name <> "@" <> Version.print manifest.version <> " not in metadata.published, skipping"
-              pure { visited: newVisited, results: acc.results }
+              pure next
             Just { compilers }
               | elem compiler compilers -> do
                   -- Already has compiler: propagate through to find stranded packages
-                  sub <- go manifests newVisited manifest.name manifest.version
-                  pure { visited: sub.visited, results: acc.results <> sub.results }
+                  go next manifest.name manifest.version
               | otherwise -> do
                   result <- trySolveForCompiler { snapshot, compiler, name: manifest.name, version: manifest.version, dependencies: manifest.dependencies }
                   case result of
-                    Nothing -> pure { visited: newVisited, results: acc.results }
+                    Nothing -> pure next
                     Just entry -> do
                       emit entry
-                      pure { visited: newVisited, results: Set.insert entry acc.results }
+                      pure next { solved = next.solved + 1 }
 
 -- | Try to solve a package's dependencies for a specific compiler. Returns
 -- | the solver result if the produced build plan targets the expected compiler,
