@@ -75,6 +75,7 @@ import Registry.App.Effect.Source as Source
 import Registry.App.Effect.Storage (Storage)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Temp as Temp
 import Registry.App.Legacy.Manifest as Legacy.Manifest
 import Registry.App.Legacy.Types (RawPackageName(..), rawPackageNameMapCodec)
 import Registry.App.Manifest.SpagoYaml as SpagoYaml
@@ -83,7 +84,6 @@ import Registry.Constants (ignoredDirectories, ignoredFiles, ignoredGlobs, inclu
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.FastGlob as FastGlob
 import Registry.Foreign.Octokit (Team)
-import Registry.Foreign.Tmp as Tmp
 import Registry.Internal.Codec as Internal.Codec
 import Registry.Internal.Path as Internal.Path
 import Registry.License as License
@@ -554,7 +554,7 @@ parseSourceManifest dhallTypes { packageDir, name, version, ref, location } = do
 -- | upload. If it has been published before then the existing metadata will be
 -- | updated with the new version.
 publish :: forall s. Has PublishServices s => FilePath -> PublishData -> Eff s String PublishResult
-publish dhallTypes payload = withTempDir \tmp -> do
+publish dhallTypes payload = Temp.withTempDir \tmp -> do
   let printedName = PackageName.print payload.name
 
   Log.debug $ "Publishing package " <> printedName <> " with payload:\n" <> stringifyJson Operation.publishCodec payload
@@ -1113,7 +1113,7 @@ findAllCompilers { source, manifest, compilers } = do
         Cache.getJson cacheDir key compilationCodec >>= case _ of
           Nothing -> do
             Log.debug $ "No cached compilation, compiling with compiler " <> Version.print target
-            result <- withTempDir \workdir -> do
+            result <- Temp.withTempDir \workdir -> do
               let installed = Path.concat [ workdir, ".registry" ]
               Iris.fromAff $ FS.Extra.ensureDirectory installed
               buildPlanForCompiler <- MatrixBuilder.resolutionsToBuildPlan resolutions
@@ -1173,7 +1173,7 @@ publishToPursuit
    . Has (Pursuit & Log) s
   => PublishToPursuit
   -> Eff s String Unit
-publishToPursuit { source, compiler, resolutions, installedResolutions } = withTempDir \tmp -> do
+publishToPursuit { source, compiler, resolutions, installedResolutions } = Temp.withTempDir \tmp -> do
   Log.debug "Generating a resolutions file"
 
   when (compiler < Purs.minPursuitPublish) do
@@ -1360,9 +1360,6 @@ buildKey prefix (Manifest manifest) resolutions compiler = do
   let inputs = foldlWithIndex (\name prev version -> formatPackageVersion name version <> prev) "" resolutions
   hash <- Eff.liftEffect $ Sha256.hashString inputs
   pure $ String.joinWith "__" [ prefix, PackageName.print manifest.name, Version.print manifest.version, Version.print compiler, Sha256.print hash ]
-
-withTempDir :: forall s e a. (FilePath -> Eff s e a) -> Eff s e a
-withTempDir = Eff.bracket (Eff.liftEffect Tmp.mkTmpDir) (Iris.fromAff <<< FS.Extra.remove)
 
 -- | Errors that can occur when validating license consistency
 data LicenseValidationError = LicenseMismatch { manifest :: License, detected :: Array License }

@@ -11,6 +11,7 @@ import Node.ChildProcess.Types (Exit(..))
 import Node.FS.Aff as FS
 import Node.Library.Execa as Execa
 import Node.Path as Path
+import Registry.App.CLI.Process as Process
 import Registry.Foreign.Tmp as Tmp
 
 -- | Attempt to detect the license associated with a set of provided files
@@ -27,7 +28,7 @@ detect :: FilePath -> Aff (Either String (Array String))
 detect directory = do
   let cmd = "licensee"
   let args = [ "detect", "--json", directory ]
-  result <- _.getResult =<< Execa.execa cmd args identity
+  result <- Process.run $ Execa.execa cmd args identity
   pure case result.exit of
     -- Licensee will exit with `1` if it didn't parse any licenses,
     -- but we consider this valid Licensee output.

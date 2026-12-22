@@ -53,6 +53,7 @@ import Effect.Ref as Ref
 import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
+import Iris.Effect.Fiber as Fiber
 import JSON as JSON
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
@@ -251,55 +252,45 @@ repoPath env = case _ of
 -- | had any effect (ie. if the repo was already up-to-date).
 pull :: forall s. Has Log s => RegistryEnv -> RepoKey -> Eff s String GitResult
 pull env repoKey = do
-  let
-    path = repoPath env repoKey
-    address = repoAddress env repoKey
-    fetchLatest = do
-      Log.debug $ "Fetching repo at path " <> path
-      -- First, we need to verify whether we should clone or pull.
-      Iris.fromAff (Aff.attempt (FS.Aff.stat path)) >>= case _ of
-        -- When the repository doesn't exist at the given file path we can go
-        -- straight to a clone.
-        Left _ -> do
-          let formatted = address.owner <> "/" <> address.repo
-          let url = "https://github.com/" <> formatted <> ".git"
-          Log.debug $ "Didn't find " <> formatted <> " locally, cloning..."
-          Iris.fromAff (Git.gitCLI [ "clone", url, path ] Nothing) >>= case _ of
-            Left err -> do
-              Log.error $ "Failed to git clone repo " <> url <> " due to a git error: " <> err
-              Eff.fail $ "Could not read the repository at " <> formatted
-            Right _ ->
-              pure Git.Changed
+  let path = repoPath env repoKey
+  exists <- isRight <$> Iris.fromAff (Aff.attempt (FS.Aff.stat path))
+  now <- Eff.liftEffect nowUTC
+  lastPull <- Map.lookup path <$> Eff.liftEffect (Ref.read env.debouncer)
+  case lastPull of
+    Just prev | exists && DateTime.diff now prev <= Duration.Minutes 1.0 -> pure Git.NoChange
+    _ -> Eff.bracketExit (pure unit) (\_ exit -> Eff.liftEffect $ afterPull path exit) (\_ -> fetchLatest path exists)
+  where
+  -- A sibling can fail after Git updates the checkout but before we read it.
+  -- Invalidate the old snapshot even if the next pull reports no changes.
+  afterPull path exit = do
+    let CacheRef cache = env.cacheRef
+    case exit of
+      Fiber.Succeeded Git.NoChange -> pure unit
+      _ -> case repoKey of
+        RegistryRepo -> Ref.modify_ (_ { metadata = Nothing }) cache
+        ManifestIndexRepo -> Ref.modify_ (_ { manifests = Nothing }) cache
+        LegacyPackageSetsRepo -> pure unit
+    case exit of
+      Fiber.Succeeded _ -> do
+        now <- nowUTC
+        Ref.modify_ (Map.insert path now) env.debouncer
+      _ -> Ref.modify_ (Map.delete path) env.debouncer
 
-        -- If it does, then we should pull.
-        Right _ -> do
-          Log.debug $ "Found repo at path " <> path <> ", pulling latest."
-          Git.gitPull { address, pullMode: env.pull } path
-
-  -- Check if the repo directory exists before consulting the debouncer.
-  -- This ensures that if the scratch directory is deleted (e.g., for test
-  -- isolation), we always re-clone rather than returning a stale NoChange.
-  repoExists <- Iris.fromAff $ Aff.attempt (FS.Aff.stat path)
-  case repoExists of
-    Left _ -> do
-      -- Repo doesn't exist, bypass debouncer entirely and clone fresh
-      result <- Eff.attempt fetchLatest
-      now <- Eff.liftEffect nowUTC
-      Eff.liftEffect $ Ref.modify_ (Map.insert path now) env.debouncer
-      either Eff.fail pure result
-    Right _ -> do
-      -- Repo exists, check debouncer
-      now <- Eff.liftEffect nowUTC
-      debouncers <- Eff.liftEffect $ Ref.read env.debouncer
-      case Map.lookup path debouncers of
-        -- We will be behind the upstream by at most this amount of time.
-        Just prev | DateTime.diff now prev <= Duration.Minutes 1.0 ->
-          pure Git.NoChange
-        -- If we didn't debounce, then we should fetch the upstream.
-        _ -> do
-          result <- Eff.attempt fetchLatest
-          Eff.liftEffect $ Ref.modify_ (Map.insert path now) env.debouncer
-          either Eff.fail pure result
+  fetchLatest path exists = do
+    let address = repoAddress env repoKey
+    Log.debug $ "Fetching repo at path " <> path
+    if exists then do
+      Log.debug $ "Found repo at path " <> path <> ", pulling latest."
+      Git.gitPull { address, pullMode: env.pull } path
+    else do
+      let formatted = address.owner <> "/" <> address.repo
+      let url = "https://github.com/" <> formatted <> ".git"
+      Log.debug $ "Didn't find " <> formatted <> " locally, cloning..."
+      Iris.fromAff (Git.gitCLI [ "clone", url, path ] Nothing) >>= case _ of
+        Left err -> do
+          Log.error $ "Failed to git clone repo " <> url <> " due to a git error: " <> err
+          Eff.fail $ "Could not read the repository at " <> formatted
+        Right _ -> pure Git.Changed
 
 pullRegistry :: forall s. Has Log s => RegistryEnv -> String -> Eff s String GitResult
 pullRegistry env resource = Eff.mapError
@@ -406,7 +397,6 @@ liveRead env = do
 
       Git.Changed -> do
         Log.info "Registry repo has changed, clearing metadata cache..."
-        Eff.liftEffect $ Ref.modify_ (_ { metadata = Nothing }) cache
         readMetadataFromDisk
 
   loadAllMetadata = do

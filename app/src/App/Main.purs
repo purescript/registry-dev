@@ -1,76 +1,50 @@
-module Registry.App.Main where
+module Registry.App.Main (main) where
 
-import Registry.App.Prelude hiding ((/))
+import Registry.App.Prelude
 
-import Data.DateTime (diff)
-import Data.Time.Duration (Milliseconds(..), Seconds(..))
-import Effect.Aff as Aff
 import Effect.Class.Console as Console
-import Effect.Ref as Ref
+import Effect.Exception as Exception
+import Iris.Effect (None)
+import Iris.Effect.Deferred as Deferred
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
+import Iris.Effect.Fiber (Exit(..))
 import Node.EventEmitter as EventEmitter
 import Node.Process as Process
-import Registry.App.Server.Env (createServerEnv)
+import Registry.App.Iris.Aff as Iris
 import Registry.App.Server.Env as Env
 import Registry.App.Server.Healthcheck as Healthcheck
 import Registry.App.Server.JobExecutor as JobExecutor
 import Registry.App.Server.Router as Router
 
 main :: Effect Unit
-main = createServerEnv # Aff.runAff_ case _ of
-  Left error -> liftEffect do
-    Console.log $ "Failed to start server: " <> Aff.message error
+main = void $ Eff.run server case _ of
+  Failed impossible -> absurd impossible
+  Died error -> do
+    Console.error $ "Registry server failed: " <> Exception.message error
     Process.exit' 1
-  Right env -> do
-    when env.vars.readOnly do
-      Console.log "READONLY mode enabled: git push, S3 upload, and Pursuit publish are disabled."
-    healthcheck <- case env.vars.resourceEnv.healthchecksUrl of
-      Nothing -> do
-        Console.log "HEALTHCHECKS_URL not set, healthcheck pinging disabled"
-        pure Nothing
-      Just healthchecksUrl -> Just <$> Aff.launchAff (Healthcheck.run env healthchecksUrl)
-    executor <- Aff.launchAff $ withRetryLoop "Job executor" do
-      result <- JobExecutor.runJobExecutor env
-      liftEffect $ Ref.write Env.Restarting env.executorStatus
-      pure result
-    close <- Router.runRouter env
-    shuttingDown <- Ref.new false
-    let
-      shutdown = do
-        alreadyStopping <- Ref.read shuttingDown
-        unless alreadyStopping do
-          Ref.write true shuttingDown
-          close $ Console.log "Shutting down registry server"
-          Aff.launchAff_ do
-            let reason = Aff.error "Registry server shutting down"
-            for_ healthcheck $ Aff.killFiber reason
-            Aff.killFiber reason executor
-    Process.process # EventEmitter.on_ (Process.mkSignalH' "SIGTERM") shutdown
-    Process.process # EventEmitter.on_ (Process.mkSignalH' "SIGINT") shutdown
-  where
-  -- | Run an Aff action in a loop with exponential backoff on failure.
-  -- | If the action runs for longer than 60 seconds before failing,
-  -- | the restart delay resets to the initial value (heuristic for stability).
-  withRetryLoop :: String -> Aff (Either Aff.Error Unit) -> Aff Unit
-  withRetryLoop name action = loop initialRestartDelay
-    where
-    initialRestartDelay = Milliseconds 100.0
+  Cancelled -> pure unit
+  Succeeded _ -> pure unit
 
-    loop restartDelay = do
-      start <- nowUTC
-      result <- action
-      end <- nowUTC
+server :: Eff None Void Unit
+server = do
+  env <- Iris.fromAff Env.createServerEnv
+  when env.vars.readOnly do
+    Eff.liftEffect $ Console.log "READONLY mode enabled: git push, S3 upload, and Pursuit publish are disabled."
 
-      Console.error case result of
-        Left error -> name <> " failed: " <> Aff.message error
-        Right _ -> name <> " exited for no reason."
+  stop <- Deferred.new
+  let
+    listen = Eff.liftEffect do
+      let shutdown = void $ Deferred.completeEffect stop unit
+      removeTerm <- Process.process # EventEmitter.on (Process.mkSignalH' "SIGTERM") shutdown
+      removeInt <- Process.process # EventEmitter.on (Process.mkSignalH' "SIGINT") shutdown
+      pure (removeTerm *> removeInt)
+    close stopServing = Eff.liftEffect $ stopServing (Console.log "Shutting down registry server")
 
-      -- This is a heuristic: if the executor keeps crashing immediately, we
-      -- restart with an exponentially increasing delay, but once the executor
-      -- had a run longer than a minute, we start over with a small delay.
-      let
-        nextRestartDelay
-          | end `diff` start > Seconds 60.0 = initialRestartDelay
-          | otherwise = restartDelay <> restartDelay
-
-      Aff.delay nextRestartDelay
-      loop nextRestartDelay
+  -- Keep both listeners installed until the workers have finished cleaning up.
+  Eff.bracket listen Eff.liftEffect \_ -> Eff.supervise do
+    case env.vars.resourceEnv.healthchecksUrl of
+      Nothing -> Eff.liftEffect $ Console.log "HEALTHCHECKS_URL not set, healthcheck pinging disabled"
+      Just url -> void $ Eff.fork (Healthcheck.run env url)
+    void $ Eff.fork (JobExecutor.runJobExecutor env)
+    Eff.bracket (Eff.liftEffect (Router.runRouter env)) close \_ -> Deferred.await stop

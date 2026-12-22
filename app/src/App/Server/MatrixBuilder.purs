@@ -14,6 +14,7 @@ module Registry.App.Server.MatrixBuilder
 
 import Registry.App.Prelude
 
+import Control.Parallel as Parallel
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (elem, foldM)
@@ -40,8 +41,8 @@ import Registry.App.Effect.Registry as Registry
 import Registry.App.Effect.Storage (Storage)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Temp as Temp
 import Registry.Foreign.FSExtra as FS.Extra
-import Registry.Foreign.Tmp as Tmp
 import Registry.ManifestIndex (ManifestIndex)
 import Registry.ManifestIndex as ManifestIndex
 import Registry.Metadata as Metadata
@@ -53,22 +54,19 @@ import Registry.Version as Version
 
 runMatrixJob :: forall s. Has (RegistryRead & RegistryWrite & Storage & Log) s => MatrixJobData -> Eff s String (Map PackageName Range)
 runMatrixJob { compilerVersion, packageName, packageVersion, payload: buildPlan } = do
-  workdir <- Eff.liftEffect Tmp.mkTmpDir
-  let installed = Path.concat [ workdir, ".registry" ]
-  Iris.fromAff $ FS.Extra.ensureDirectory installed
-
   -- Read metadata to get integrity info for each package in the build plan
   buildPlanWithIntegrity <- resolutionsToBuildPlan
     (Map.insert packageName packageVersion buildPlan)
 
-  installBuildPlan buildPlanWithIntegrity installed
-  result <- Purs.compile
-    { globs: [ Path.concat [ installed, "*/src/**/*.purs" ] ]
-    , profile: Purs.PackageBuild
-    , version: Just compilerVersion
-    , cwd: Just workdir
-    }
-  Iris.fromAff $ FS.Extra.remove workdir
+  result <- Temp.withTempDir \workdir -> do
+    let installed = Path.concat [ workdir, ".registry" ]
+    installBuildPlan buildPlanWithIntegrity installed
+    Purs.compile
+      { globs: [ Path.concat [ installed, "*/src/**/*.purs" ] ]
+      , profile: Purs.PackageBuild
+      , version: Just compilerVersion
+      , cwd: Just workdir
+      }
   case result of
     Left err -> do
       Log.info $ Array.fold
@@ -113,15 +111,14 @@ type MatrixSnapshot =
   , compilers :: NonEmptyArray Version
   }
 
--- TODO feels like we should be doing this at startup and use the cache instead
--- of reading files all over again
+-- The two reads pull different Git checkouts. Join all three inputs before
+-- building the index, and cancel the other reads if one fails.
 readMatrixSnapshot :: forall s. Has RegistryRead s => Eff s String MatrixSnapshot
-readMatrixSnapshot = do
-  metadata <- Registry.readAllMetadata
-  manifestIndex <- Registry.readAllManifests
-  compilers <- PursVersions.pursVersions
-  -- TODO here we are building the compiler index, but we should really cache it
-  pure { compilerIndex: Solver.buildCompilerIndex compilers manifestIndex metadata, manifestIndex, metadata, compilers }
+readMatrixSnapshot = Parallel.sequential ado
+  metadata <- Parallel.parallel Registry.readAllMetadata
+  manifestIndex <- Parallel.parallel Registry.readAllManifests
+  compilers <- Parallel.parallel PursVersions.pursVersions
+  in { compilerIndex: Solver.buildCompilerIndex compilers manifestIndex metadata, manifestIndex, metadata, compilers }
 
 -- | A build plan entry with integrity information for verification.
 type BuildPlanEntry = { version :: Version, hash :: Sha256, bytes :: Number }

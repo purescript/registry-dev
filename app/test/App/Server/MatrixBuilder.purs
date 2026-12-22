@@ -8,15 +8,20 @@ import Data.Map as Map
 import Data.Set as Set
 import Effect.Aff as Aff
 import Effect.Ref as Ref
+import Iris.Effect.Deferred as Deferred
 import Iris.Effect.Eff as Eff
+import Iris.Effect.Environment as Environment
+import Iris.Effect.Time as Time
 import Registry.API.V1 (Job(..), SortOrder(..))
 import Registry.API.V1 as V1
+import Registry.App.Effect.Registry (RegistryRead(..))
+import Registry.App.Iris.Aff as Iris
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.MatrixBuilder as MatrixBuilder
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Solver as Solver
-import Registry.Test.Assert.Eff (runBaseEffects, runRegistryMock)
+import Registry.Test.Assert.Eff (emptyRegistryRead, runBaseEffects, runRegistryMock)
 import Registry.Test.Utils as Utils
 import Test.Registry.App.SQLite (withDatabaseAff)
 import Test.Spec as Spec
@@ -24,6 +29,23 @@ import Test.Spec.Assertions as Assert
 
 spec :: Spec.Spec Unit
 spec = do
+  Spec.it "a failed snapshot read interrupts its sibling and waits for cleanup" do
+    released <- liftEffect $ Ref.new false
+    result <- Iris.toAff $ Time.timeout 2_000 do
+      started <- Deferred.new
+      let
+        RegistryRead reads = emptyRegistryRead
+        cleanup = Time.sleep 10 *> Eff.liftEffect (Ref.write true released)
+        reader = RegistryRead reads
+          { readAllMetadata = Eff.finally cleanup do
+              void $ Deferred.complete started unit
+              Time.sleep 60_000 $> Map.empty
+          , readAllManifests = Deferred.await started *> Eff.fail "invalid index"
+          }
+      Eff.provide (Environment.singleton reader) (void MatrixBuilder.readMatrixSnapshot)
+    result `Assert.shouldEqual` Left "invalid index"
+    liftEffect (Ref.read released) >>= Assert.shouldEqual true
+
   Spec.describe "solveDependantsForCompiler" do
     Spec.it "cascades to dependant for a new compiler" do
       let { solverData, index, metadata } = setup [ "0.15.10" ]

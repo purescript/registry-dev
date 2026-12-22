@@ -28,11 +28,12 @@ else
         import assert from "node:assert/strict";
         import { createServer } from "node:http";
         import { report } from "./output/Registry.App.Server.Healthcheck/index.js";
+        import { toAff } from "./output/Registry.App.Iris.Aff/index.js";
         import { runAff_ } from "./output/Effect.Aff/index.js";
         import { Left, Right, either } from "./output/Data.Either/index.js";
 
-        const execute = aff => new Promise((resolve, reject) =>
-          runAff_(result => () => either(reject)(resolve)(result))(aff)());
+        const execute = action => new Promise((resolve, reject) =>
+          runAff_(result => () => either(reject)(either(reject)(resolve))(result))(toAff(action))());
         async function main() {
           let received, hang = false;
           const server = createServer(async (req, res) => {

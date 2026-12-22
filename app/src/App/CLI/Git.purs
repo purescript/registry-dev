@@ -16,6 +16,7 @@ import Parsing as Parsing
 import Parsing.Combinators as Parsing.Combinators
 import Parsing.String as Parsing.String
 import Parsing.String.Basic as Parsing.String.Basic
+import Registry.App.CLI.Process as Process
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
@@ -92,7 +93,7 @@ mkAuthOrigin address committer = AuthOrigin $ Array.fold
 -- | Run the `git` tool via the command line.
 gitCLI :: Array String -> Maybe FilePath -> Aff (Either String String)
 gitCLI args cwd = do
-  result <- liftAff $ _.getResult =<< Execa.execa "git" args (_ { cwd = cwd })
+  result <- Process.run $ Execa.execa "git" args (_ { cwd = cwd })
   pure case result.exit of
     Normally 0 -> Right (String.trim result.stdout)
     _ -> Left (result.stdout <> result.stderr)

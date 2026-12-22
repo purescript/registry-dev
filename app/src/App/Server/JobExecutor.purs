@@ -1,21 +1,25 @@
 module Registry.App.Server.JobExecutor
   ( runJobExecutor
+  , runTimedJob
   ) where
 
 import Registry.App.Prelude hiding ((/))
 
 import Control.Monad.Maybe.Trans (MaybeT(..), runMaybeT)
-import Control.Parallel as Parallel
 import Data.Array as Array
+import Data.DateTime as DateTime
 import Data.Int as Int
 import Data.Map as Map
 import Data.Time.Duration as Duration
-import Effect.Aff as Aff
+import Effect.Class.Console as Console
+import Effect.Exception as Exception
 import Effect.Ref as Ref
-import Iris.Effect (class Has, type (&))
+import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
+import Iris.Effect.Fiber (Exit(..))
+import Iris.Effect.Time as Time
 import Record as Record
 import Registry.API.V1 (Job(..))
 import Registry.API.V1 as V1
@@ -26,7 +30,6 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Iris.Aff as Iris
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.Env (ServerEnv, ServerServices)
 import Registry.App.Server.Env as Env
@@ -36,8 +39,36 @@ import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Version as Version
 
-runJobExecutor :: ServerEnv -> Aff (Either Aff.Error Unit)
-runJobExecutor env = run Nothing do
+-- Observe defects at the worker boundary without turning cancellation into a
+-- failure. On shutdown, unfinished jobs stay eligible for reset on startup.
+observe :: forall s e a. Eff s String a -> Eff s e (Either String a)
+observe action = Eff.supervise do
+  worker <- Eff.fork action
+  Eff.await worker >>= case _ of
+    Succeeded value -> pure (Right value)
+    Failed message -> pure (Left message)
+    Died error -> pure (Left (Exception.message error))
+    Cancelled -> Eff.fromExit Cancelled
+
+runJobExecutor :: ServerEnv -> Eff None Void Unit
+runJobExecutor env = restart 100
+  where
+  restart delay = do
+    start <- Eff.liftEffect nowUTC
+    result <- observe $ Assembly.run (Env.services env Nothing) (processJobs env)
+    end <- Eff.liftEffect nowUTC
+    Eff.liftEffect do
+      Ref.write Env.Restarting env.executorStatus
+      Console.error case result of
+        Left message -> "Job executor failed: " <> message
+        Right _ -> "Job executor exited unexpectedly."
+    -- Reset the backoff after a stable minute. Node treats overflows as 1 ms.
+    let next = if DateTime.diff end start > Duration.Seconds 60.0 then 100 else min 300_000 (delay * 2)
+    Time.sleep next
+    restart next
+
+processJobs :: ServerEnv -> Eff ServerServices String Unit
+processJobs env = do
   Eff.liftEffect $ Ref.write Env.Initializing env.executorStatus
   Log.info "Starting Job Executor"
   -- Before starting the executor we check if we need to run a whole-registry
@@ -64,21 +95,16 @@ runJobExecutor env = run Nothing do
         <> "that requires investigation."
     Log.error $ "Pausing job processing for 5 minutes to allow investigation..."
     Eff.liftEffect $ Ref.write Env.Paused env.executorStatus
-    Iris.fromAff $ Aff.delay $ Duration.fromDuration $ Duration.Minutes 5.0
+    Time.sleep 300_000
 
   loop
   where
-  run :: forall a. Maybe V1.JobId -> Eff ServerServices String a -> Aff (Either Aff.Error a)
-  run jobId action = Aff.attempt do
-    result <- Iris.toAff $ Assembly.run (Env.services env jobId) $ Eff.catch action \err -> Log.error err *> Eff.fail err
-    either (Aff.throwError <<< Aff.error) pure result
-
   loop = do
     maybeJob <- findNextAvailableJob
     Eff.liftEffect $ Ref.write Env.Operational env.executorStatus
     case maybeJob of
       Nothing -> do
-        Iris.fromAff $ Aff.delay $ Duration.fromDuration $ Duration.Seconds 1.0
+        Time.sleep 1_000
         loop
 
       Just job -> do
@@ -88,53 +114,28 @@ runJobExecutor env = run Nothing do
 
         Db.execute \db -> SQLite.startJob db { jobId, startedAt: now }
 
-        -- We race the job execution against a timeout; if the timeout happens first,
-        -- we kill the job and move on to the next one.
-        jobResult <- Iris.fromAff do
-          let execute = Just <$> run (Just jobId) (executeJob env.vars.resourceEnv.dhallTypes (API.getPacchettiBotti env.vars.publicKey) job)
-          let delay = Duration.fromDuration (jobTimeout job)
-          let timeout = Aff.delay delay $> Nothing
-          Parallel.sequential $ Parallel.parallel execute <|> Parallel.parallel timeout
-
-        outcome <- case jobResult of
-          Nothing -> do
-            now' <- Eff.liftEffect nowUTC
-            let Duration.Minutes mins = jobTimeout job
-            let message = "Job timed out after " <> show (Int.floor mins) <> " minutes."
-            Db.execute \db -> SQLite.insertLogLine db { level: V1.Error, message, jobId, timestamp: now' }
-            Log.error $ "Job " <> unwrap jobId <> " timed out."
-            pure
-              { success: false
-              , disposition: Nothing
-              , error: Just { code: V1.JobTimedOut, message }
-              }
-
-          Just (Left err) -> do
-            let message = Aff.message err
-            Log.warn $ "Job " <> unwrap jobId <> " failed:\n" <> message
-            pure
-              { success: false
-              , disposition: Nothing
-              , error: Just { code: V1.JobFailed, message }
-              }
-
-          Just (Right disposition) -> do
-            Log.info $ "Job " <> unwrap jobId <> " succeeded."
-            pure
-              { success: true
-              , disposition
-              , error: Nothing
-              }
+        result <- runTimedJob (jobTimeout job) $ Assembly.run (Env.services env (Just jobId)) $
+          executeJob env.vars.resourceEnv.dhallTypes (API.getPacchettiBotti env.vars.publicKey) job
 
         finishedAt <- Eff.liftEffect nowUTC
-        Db.execute \db -> SQLite.finishJob db
-          { jobId
-          , finishedAt
-          , success: outcome.success
-          , disposition: outcome.disposition
-          , error: outcome.error
-          }
+        case result of
+          Left error -> do
+            Db.execute \db -> do
+              SQLite.insertLogLine db { level: V1.Error, message: error.message, jobId, timestamp: finishedAt }
+              SQLite.finishJob db { jobId, finishedAt, success: false, disposition: Nothing, error: Just error }
+            Log.error $ "Job " <> unwrap jobId <> " failed:\n" <> error.message
+          Right disposition -> do
+            Db.execute \db -> SQLite.finishJob db { jobId, finishedAt, success: true, disposition, error: Nothing }
+            Log.info $ "Job " <> unwrap jobId <> " succeeded."
         loop
+
+runTimedJob :: forall s e a. Duration.Minutes -> Eff s String a -> Eff s e (Either V1.JobError a)
+runTimedJob limit@(Duration.Minutes minutes) action = do
+  let Duration.Milliseconds ms = Duration.fromDuration limit
+  observe (Time.timeout (Int.floor ms) action) <#> case _ of
+    Left message -> Left { code: V1.JobFailed, message }
+    Right Nothing -> Left { code: V1.JobTimedOut, message: "Job timed out after " <> show (Int.floor minutes) <> " minutes." }
+    Right (Just value) -> Right value
 
 -- TODO: here we only get a single package for each operation, but really we should
 -- have all of them and toposort them. There is something in ManifestIndex but not
