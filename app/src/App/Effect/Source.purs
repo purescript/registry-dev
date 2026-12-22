@@ -185,5 +185,5 @@ live = do
                 Eff.fail NoToplevelDir
               Just path -> do
                 Log.debug "Extracting the tarball..."
-                Eff.liftEffect $ Tar.extract { cwd: destination, archive: tarballName }
+                Eff.mapError Fatal $ Tar.extract { cwd: destination, archive: tarballName }
                 pure { path, published: commitDate }

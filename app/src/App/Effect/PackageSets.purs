@@ -233,7 +233,7 @@ live workdir = do
         Just { hash, bytes } -> do
           Log.debug $ "Installing " <> formattedName
           Storage.download name version tarballPath { hash, bytes }
-          Eff.liftEffect $ Tar.extract { cwd: packagesWorkDir, archive: tarballName }
+          Tar.extract { cwd: packagesWorkDir, archive: tarballName }
           Iris.fromAff do
             FS.Extra.remove tarballPath
             FS.Aff.rename extractedPath installPath

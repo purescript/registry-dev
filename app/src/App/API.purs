@@ -57,6 +57,7 @@ import Parsing.String as Parsing.String
 import Registry.API.V1 (PackageSetJobData, PublishJobDisposition(..))
 import Registry.App.Auth as Auth
 import Registry.App.CLI.Licensee as Licensee
+import Registry.App.CLI.Process as Process
 import Registry.App.CLI.Purs (CompilerFailure(..), compilerFailureCodec)
 import Registry.App.CLI.Purs as Purs
 import Registry.App.CLI.PursVersions as PursVersions
@@ -747,7 +748,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       let storedTarballPath = Path.concat [ tmp, "stored-" <> storedPackageDirname <> ".tar.gz" ]
       Storage.download receivedManifest.name receivedManifest.version storedTarballPath { hash: info.hash, bytes: info.bytes }
       when (isNothing existingManifest) do
-        Eff.liftEffect $ Tar.extract { cwd: tmp, archive: storedTarballPath }
+        Tar.extract { cwd: tmp, archive: storedTarballPath }
         storedManifest <- Iris.fromAff (readJsonFile Manifest.codec (Path.concat [ tmp, storedPackageDirname, "purs.json" ])) >>= case _ of
           Left error -> Eff.fail $ "Could not verify the manifest in the existing tarball for " <> formatPackageVersion receivedManifest.name receivedManifest.version <> ": " <> error
           Right manifest -> pure manifest
@@ -966,7 +967,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       Log.notice "Package source is verified! Packaging tarball and uploading to the storage backend..."
       let tarballName = packageDirname <> ".tar.gz"
       let tarballPath = Path.concat [ tmp, tarballName ]
-      Eff.liftEffect $ Tar.create { cwd: tmp, folderName: packageDirname }
+      Tar.create { cwd: tmp, folderName: packageDirname }
 
       Log.info "Tarball created. Verifying its size..."
       bytes <- Iris.fromAff $ map FS.Stats.size $ FS.Aff.stat tarballPath
@@ -1330,9 +1331,7 @@ jsonToDhallManifest dhallTypes jsonStr = do
   -- Dhall requires that the path begin with './', but joining paths together with Node
   -- will remove the './' prefix. We need to manually append this to the relative path.
   let args = [ "--records-loose", "--unions-strict", Path.concat [ dhallTypes, "v1", "Manifest.dhall" ] ]
-  process <- Execa.execa cmd args identity
-  for_ process.stdin \{ writeUtf8End } -> writeUtf8End jsonStr
-  result <- process.getResult
+  result <- Process.runWithInput (Just jsonStr) $ Execa.execa cmd args identity
   pure case result.exit of
     Normally 0 -> Right jsonStr
     _ -> Left result.stderr

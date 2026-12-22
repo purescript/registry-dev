@@ -5,38 +5,38 @@ module Registry.App.CLI.Tar
 
 import Registry.App.Prelude
 
-import Data.String as String
-import Node.ChildProcess as ChildProcess
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
+import Node.ChildProcess.Types (Exit(..))
+import Node.Library.Execa as Execa
+import Registry.App.CLI.Process as Process
+import Registry.App.Iris.Aff as Iris
 
 type ExtractArgs = { cwd :: String, archive :: FilePath }
 
--- | Extracts the tarball at the given relative file path into cwd. Resulting
--- | directory name will be the archive name minus '.tar.gz'.
-extract :: forall m. MonadEffect m => ExtractArgs -> m Unit
-extract { cwd, archive } = liftEffect do
-  let cmd = "tar -xzf " <> archive
-  void $ ChildProcess.execSync' cmd (_ { cwd = Just cwd })
+extract :: forall s. ExtractArgs -> Eff s String Unit
+extract { cwd, archive } = tar cwd [ "-xzf", archive ]
 
 type CreateArgs = { cwd :: String, folderName :: String }
 
--- | Create a tarball in cwd given a relative path to a folder in that
--- | directory, writing logs to stdout.
-create :: forall m. MonadEffect m => CreateArgs -> m Unit
-create { cwd, folderName } = liftEffect do
-  let
-    cmd = String.joinWith " | " [ tarCmd, gzipCmd ]
-    gzipCmd = "gzip " <> String.joinWith " " [ "--name", ">", folderName <> ".tar.gz" ]
-    -- All these flags are here to ensure that the tarball creation is deterministic/reproducible.
-    -- They come from https://reproducible-builds.org/docs/archives/
-    tarCmd = "tar " <> String.joinWith " "
-      [ "--sort=name"
-      , "--mtime=@0"
-      , "--owner=0"
-      , "--group=0"
-      , "--numeric-owner"
-      , "--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime"
-      , "-cf"
-      , "-"
-      , folderName
-      ]
-  void $ ChildProcess.execSync' cmd (_ { cwd = Just cwd })
+-- Keep package hashes reproducible: https://reproducible-builds.org/docs/archives/
+create :: forall s. CreateArgs -> Eff s String Unit
+create { cwd, folderName } = tar cwd
+  [ "--sort=name"
+  , "--mtime=@0"
+  , "--owner=0"
+  , "--group=0"
+  , "--numeric-owner"
+  , "--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime"
+  , "-czf"
+  , folderName <> ".tar.gz"
+  , "--"
+  , folderName
+  ]
+
+tar :: forall s. FilePath -> Array String -> Eff s String Unit
+tar cwd args = do
+  result <- Iris.fromAff $ Process.run $ Execa.execa "tar" args (_ { cwd = Just cwd })
+  case result.exit of
+    Normally 0 -> pure unit
+    _ -> Eff.fail $ "tar failed: " <> result.stderr

@@ -24,7 +24,6 @@ import Data.Map as Map
 import Data.Set as Set
 import Data.Set.NonEmpty as NonEmptySet
 import Data.String as String
-import Effect.Aff as Aff
 import Effect.Ref as Ref
 import Iris.Effect (class Has, type (&))
 import Iris.Effect.Eff (Eff)
@@ -154,12 +153,10 @@ installBuildPlan resolutions dependenciesDir = do
       filename = PackageName.print name <> "-" <> Version.print version <> ".tar.gz"
       filepath = Path.concat [ dependenciesDir, filename ]
     Storage.download name version filepath { hash, bytes }
-    Iris.fromAff (Aff.attempt (Tar.extract { cwd: dependenciesDir, archive: filename })) >>= case _ of
-      Left error -> do
-        Log.error $ "Failed to unpack " <> filename <> ": " <> Aff.message error
-        Eff.fail "Failed to unpack dependency tarball, cannot continue."
-      Right _ ->
-        Log.debug $ "Unpacked " <> filename
+    Eff.catch (Tar.extract { cwd: dependenciesDir, archive: filename }) \error -> do
+      Log.error $ "Failed to unpack " <> filename <> ": " <> error
+      Eff.fail "Failed to unpack dependency tarball, cannot continue."
+    Log.debug $ "Unpacked " <> filename
     Iris.fromAff $ FS.Aff.unlink filepath
     Log.debug $ "Installed " <> formatPackageVersion name version
 
