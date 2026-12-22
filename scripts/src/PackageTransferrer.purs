@@ -24,31 +24,30 @@ import Effect.Aff as Aff
 import Effect.Class.Console as Console
 import Fetch (Method(..))
 import Fetch as Fetch
+import Iris.Effect (class Has, type (&))
+import Iris.Effect.Assembly as Assembly
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import JSON as JSON
 import Node.Path as Path
 import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.Auth as Auth
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache as Cache
-import Registry.App.Effect.Env (RESOURCE_ENV)
 import Registry.App.Effect.Env as Env
-import Registry.App.Effect.GitHub (GITHUB)
+import Registry.App.Effect.GitHub (GitHub, GitHubEnv)
 import Registry.App.Effect.GitHub as GitHub
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
-import Registry.App.Effect.Registry (REGISTRY_READ)
+import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
 import Registry.Operation (AuthenticatedPackageOperation(..))
 import Registry.Operation as Operation
 import Registry.Operation.Validation as Operation.Validation
 import Registry.PackageName as PackageName
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 
 data Mode = DryRun | Submit
 
@@ -82,14 +81,16 @@ main = launchAff_ do
     DryRun -> pure Nothing
     Submit -> Just <$> Env.lookupRequired Env.pacchettibottiED25519
 
-  githubCacheRef <- Cache.newCacheRef
-  registryCacheRef <- Cache.newCacheRef
+  githubCacheRef <- GitHub.newCacheRef
+  registryCacheRef <- Registry.newCacheRef
   let cache = Path.concat [ scratchDir, ".cache" ]
 
   octokit <- Octokit.newOctokit token resourceEnv.githubApiUrl
   debouncer <- Registry.newDebouncer
 
   let
+    githubEnv = { octokit, cache, ref: githubCacheRef, githubApiUrl: resourceEnv.githubApiUrl }
+
     registryEnv :: Registry.RegistryEnv
     registryEnv =
       { jobId: Nothing
@@ -101,23 +102,23 @@ main = launchAff_ do
       , cacheRef: registryCacheRef
       }
 
-  runPackageTransferrer mode maybePrivateKey resourceEnv.registryApiUrl
-    # Except.runExcept
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # GitHub.interpret (GitHub.handle { octokit, cache, ref: githubCacheRef })
-    # Log.interpret (Log.handleTerminal Normal)
-    # Env.runResourceEnv resourceEnv
-    # Run.runBaseAff'
-    >>= case _ of
-      Left err -> do
-        Console.error $ "Error: " <> err
-        liftEffect $ Process.exit' 1
-      Right _ -> pure unit
+  runPackageTransferrer Normal registryEnv githubEnv mode maybePrivateKey resourceEnv.registryApiUrl >>= case _ of
+    Left err -> do
+      Console.error $ "Error: " <> err
+      liftEffect $ Process.exit' 1
+    Right _ -> pure unit
 
-type PackageTransferrerEffects = (REGISTRY_READ + GITHUB + LOG + RESOURCE_ENV + EXCEPT String + AFF + EFFECT + ())
+runPackageTransferrer :: LogVerbosity -> Registry.RegistryEnv -> GitHubEnv -> Mode -> Maybe String -> URL -> Aff (Either String Unit)
+runPackageTransferrer verbosity registryEnv githubEnv mode maybePrivateKey url = do
+  let
+    services = Assembly.closed Assembly.do
+      Assembly.provide (Log.terminal verbosity)
+      Assembly.service (Registry.liveRead registryEnv)
+      Assembly.service (GitHub.live githubEnv)
+  Iris.toAff $ Assembly.run services (transferPackages mode maybePrivateKey url)
 
-runPackageTransferrer :: Mode -> Maybe String -> URL -> Run PackageTransferrerEffects Unit
-runPackageTransferrer mode maybePrivateKey registryApiUrl = do
+transferPackages :: forall s. Has (RegistryRead & GitHub & Log) s => Mode -> Maybe String -> URL -> Eff s String Unit
+transferPackages mode maybePrivateKey registryApiUrl = do
   Log.info "Package Transferrer: checking for package transfers..."
   allMetadata <- Registry.readAllMetadata
 
@@ -127,7 +128,7 @@ runPackageTransferrer mode maybePrivateKey registryApiUrl = do
       Git _ -> pure Nothing -- Skip non-GitHub packages
       GitHub registered -> do
         -- Fetch tags to see if repo has moved
-        GitHub.listTags { owner: registered.owner, repo: registered.repo } >>= case _ of
+        Eff.attempt (GitHub.listTags { owner: registered.owner, repo: registered.repo }) >>= case _ of
           Left _ -> pure Nothing -- Can't fetch tags, skip
           Right tags | Array.null tags -> pure Nothing -- No tags, skip
           Right tags -> case Array.head tags of
@@ -181,12 +182,14 @@ locationsMatch loc1 loc2 =
 
 -- | Submit a transfer job for a package that has moved
 submitTransferJob
-  :: Mode
+  :: forall s
+   . Has Log s
+  => Mode
   -> Maybe String
   -> URL
   -> PackageName
   -> Location
-  -> Run PackageTransferrerEffects Unit
+  -> Eff s String Unit
 submitTransferJob mode maybePrivateKey registryApiUrl name newLocation = do
   let
     formatted = PackageName.print name
@@ -198,7 +201,7 @@ submitTransferJob mode maybePrivateKey registryApiUrl name newLocation = do
 
     Submit -> do
       privateKey <- case maybePrivateKey of
-        Nothing -> Except.throw "PACCHETTIBOTTI_ED25519 required for --submit mode"
+        Nothing -> Eff.fail "PACCHETTIBOTTI_ED25519 required for --submit mode"
         Just pk -> pure pk
 
       let
@@ -209,7 +212,7 @@ submitTransferJob mode maybePrivateKey registryApiUrl name newLocation = do
 
       -- Sign the payload with pacchettibotti keys
       signature <- case Auth.signPayload { privateKey, rawPayload } of
-        Left err -> Except.throw $ "Error signing transfer for " <> formatted <> ": " <> err
+        Left err -> Eff.fail $ "Error signing transfer for " <> formatted <> ": " <> err
         Right sig -> pure sig
 
       let
@@ -221,7 +224,7 @@ submitTransferJob mode maybePrivateKey registryApiUrl name newLocation = do
           }
 
       Log.info $ "Submitting transfer job for " <> formatted
-      result <- Run.liftAff $ submitJob (registryApiUrl <> "/v1/transfer") authenticatedData
+      result <- Iris.fromAff $ submitJob (registryApiUrl <> "/v1/transfer") authenticatedData
       case result of
         Left err ->
           Log.error $ "Failed to submit transfer job for " <> formatted <> ": " <> err

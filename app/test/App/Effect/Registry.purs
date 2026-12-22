@@ -5,14 +5,15 @@ import Registry.App.Prelude
 import Data.Map as Map
 import Effect.Aff as Aff
 import Effect.Ref as Ref
+import Iris.Effect.Eff as Eff
+import Iris.Effect.Environment as Environment
 import Node.Path as Path
 import Registry.API.V1 (JobId(..))
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache as Cache
-import Registry.App.Effect.Log (LOG, Log(..))
-import Registry.App.Effect.Log as Log
-import Registry.App.Effect.Registry (REGISTRY_READ, RegistryEnv, WriteMode(..))
+import Registry.App.Effect.Log (Log(..))
+import Registry.App.Effect.Registry (WriteMode(..))
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Tmp as Tmp
 import Registry.Metadata (Metadata(..))
@@ -20,10 +21,6 @@ import Registry.Metadata as Metadata
 import Registry.Test.Assert as Assert
 import Registry.Test.Fixtures (defaultHash, defaultLocation)
 import Registry.Test.Utils (unsafeDateTime, unsafeNonEmptyArray, unsafePackageName, unsafeVersion)
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 import Test.Spec as Spec
 
 spec :: Spec.Spec Unit
@@ -34,10 +31,8 @@ spec = do
     Registry.appendJobIdToCommitMessage (Just (JobId "job-123")) message `Assert.shouldEqual`
       "Update metadata for prelude\n\nJob ID: job-123"
 
-  -- This test exercises Registry.handleRead to verify that readMetadata does
-  -- not poison the AllMetadata cache: i.e. a single-package read must not seed
-  -- the cache with a singleton map that readAllMetadata would mistake for the
-  -- complete set.
+  -- A single-package read must not seed the cache with a singleton map that
+  -- readAllMetadata would mistake for the complete set.
   Spec.it "readMetadata does not poison AllMetadata cache for readAllMetadata" do
     Aff.bracket Tmp.mkTmpDir FS.Extra.remove \tmp -> do
       let metadataDir = Path.concat [ tmp, "registry", "metadata" ]
@@ -65,7 +60,7 @@ spec = do
       now <- nowUTC
       let registryPath = Path.concat [ tmp, "registry" ]
       debouncer <- liftEffect $ Ref.new (Map.singleton registryPath now)
-      cacheRef <- liftEffect Cache.newCacheRef
+      cacheRef <- Registry.newCacheRef
       let
         env =
           { jobId: Nothing
@@ -81,18 +76,12 @@ spec = do
           , cacheRef
           }
 
-      -- Step 1: readMetadata for one package.
-      -- Before the fix, resetFromDisk seeded the AllMetadata cache with
-      -- Map.singleton prelude metadata. After the fix, the cache is left alone.
-      _ <- runRealRegistry env $ Registry.readMetadata (unsafePackageName "prelude")
-
-      -- Step 2: readAllMetadata under Git.NoChange.
-      -- Before the fix, the singleton cache from step 1 was returned verbatim
-      -- and the assertion below would see size 1. After the fix, the handler
-      -- reads all three metadata files from disk.
-      allMetadata <- runRealRegistry env $ Registry.readAllMetadata
-
-      Map.size allMetadata `Assert.shouldEqual` 3
+      result <- Iris.toAff do
+        registry <- Eff.provide (Environment.singleton (Log \_ _ -> pure unit)) (Registry.liveRead env)
+        Eff.provide (Environment.singleton registry) do
+          _ <- Registry.readMetadata (unsafePackageName "prelude")
+          Map.size <$> Registry.readAllMetadata
+      result `Assert.shouldEqual` Right 3
 
   where
   packages =
@@ -100,16 +89,3 @@ spec = do
     , { name: "effect", version: "4.0.0", compilers: [ "0.15.15" ] }
     , { name: "control", version: "6.0.0", compilers: [ "0.15.15" ] }
     ]
-
-  -- | Run the REGISTRY_READ effect - can't use the mock here because the regression
-  -- | we are testing is in the caching code of the handle
-  runRealRegistry
-    :: forall a
-     . RegistryEnv
-    -> Run (REGISTRY_READ + LOG + EXCEPT String + AFF + EFFECT + ()) a
-    -> Aff a
-  runRealRegistry env =
-    Registry.interpretRead (Registry.handleRead env)
-      >>> Log.interpret (\(Log _ _ next) -> pure next)
-      >>> Except.catch (\err -> Run.liftAff (Aff.throwError (Aff.error err)))
-      >>> Run.runBaseAff'

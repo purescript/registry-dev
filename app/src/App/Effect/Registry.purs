@@ -1,7 +1,40 @@
--- | An effect for interacting with registry data, such as metadata, manifests,
--- | and package sets. The default handler uses local checkouts of the Git
--- | repositories for each and interactions are done on the file system.
-module Registry.App.Effect.Registry where
+-- | Read and write metadata, manifests and package sets in local Git checkouts.
+module Registry.App.Effect.Registry
+  ( RegistryRead(..)
+  , RegistryWrite(..)
+  , readManifest
+  , readAllManifests
+  , readMetadata
+  , readAllMetadata
+  , readLatestPackageSet
+  , readAllPackageSets
+  , writeManifest
+  , deleteManifest
+  , writeMetadata
+  , writePackageSet
+  , mirrorPackageSet
+  , RegistryEnv
+  , WriteMode(..)
+  , Repos
+  , defaultRepos
+  , Debouncer
+  , newDebouncer
+  , CacheRef
+  , newCacheRef
+  , liveRead
+  , liveWrite
+  , RepoKey(..)
+  , CommitKey(..)
+  , commitKeyToPaths
+  , commitKeyToRepoKey
+  , repoAddress
+  , repoPath
+  , pull
+  , appendJobIdToCommitMessage
+  , readManifestIndexFromDisk
+  , readAllMetadataFromDisk
+  , listPackageSetVersions
+  ) where
 
 import Registry.App.Prelude
 
@@ -11,25 +44,26 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.Codec.JSON as CJ
 import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
-import Data.Exists as Exists
 import Data.Map as Map
 import Data.Set as Set
 import Data.String as String
 import Data.Time.Duration as Duration
 import Effect.Aff as Aff
 import Effect.Ref as Ref
+import Iris.Effect (class Has, type (&), None)
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import JSON as JSON
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
 import Registry.API.V1 (JobId)
 import Registry.App.CLI.Git (GitResult)
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache (class MemoryEncodable, Cache, CacheRef, MemoryEncoding(..))
-import Registry.App.Effect.Cache as Cache
-import Registry.App.Effect.GitHub (GITHUB)
+import Registry.App.Effect.GitHub (GitHub)
 import Registry.App.Effect.GitHub as GitHub
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
+import Registry.App.Iris.Aff as Iris
 import Registry.App.Legacy.PackageSet (PscTag(..))
 import Registry.App.Legacy.PackageSet as Legacy.PackageSet
 import Registry.App.Legacy.Types (legacyPackageSetCodec)
@@ -45,114 +79,83 @@ import Registry.PackageName as PackageName
 import Registry.PackageSet as PackageSet
 import Registry.Range as Range
 import Registry.Version as Version
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 import Safe.Coerce (coerce)
 
-data RegistryCache (c :: Type -> Type -> Type) a
-  = AllManifests (c ManifestIndex a)
-  | AllMetadata (c (Map PackageName Metadata) a)
+newtype RegistryRead = RegistryRead
+  { readManifest :: PackageName -> Version -> Eff None String (Maybe Manifest)
+  , readAllManifests :: Eff None String ManifestIndex
+  , readMetadata :: PackageName -> Eff None String (Maybe Metadata)
+  , readAllMetadata :: Eff None String (Map PackageName Metadata)
+  , readLatestPackageSet :: Eff None String (Maybe PackageSet)
+  , readAllPackageSets :: Eff None String (Map Version PackageSet)
+  }
 
-instance Functor2 c => Functor (RegistryCache c) where
-  map k (AllManifests a) = AllManifests (map2 k a)
-  map k (AllMetadata a) = AllMetadata (map2 k a)
-
-instance MemoryEncodable RegistryCache where
-  encodeMemory (AllManifests next) = Exists.mkExists $ Key "ManifestIndex" next
-  encodeMemory (AllMetadata next) = Exists.mkExists $ Key "AllMetadata" next
-
-type REGISTRY_CACHE r = (registryCache :: Cache RegistryCache | r)
-
-_registryCache :: Proxy "registryCache"
-_registryCache = Proxy
-
-data RegistryRead a
-  = ReadManifest PackageName Version (Either String (Maybe Manifest) -> a)
-  | ReadAllManifests (Either String ManifestIndex -> a)
-  | ReadMetadata PackageName (Either String (Maybe Metadata) -> a)
-  | ReadAllMetadata (Either String (Map PackageName Metadata) -> a)
-  | ReadLatestPackageSet (Either String (Maybe PackageSet) -> a)
-  | ReadAllPackageSets (Either String (Map Version PackageSet) -> a)
-
-derive instance Functor RegistryRead
-
-data RegistryWrite a
-  = WriteManifest Manifest (Either String Unit -> a)
-  | DeleteManifest PackageName Version (Either String Unit -> a)
-  | WriteMetadata PackageName Metadata (Either String Unit -> a)
-  | WritePackageSet PackageSet String (Either String Unit -> a)
-  | MirrorPackageSet PackageSet (Either String Unit -> a)
-
-derive instance Functor RegistryWrite
-
--- | An effect for reading registry resources, like manifests, metadata, and
--- | package sets.
-type REGISTRY_READ r = (registryRead :: RegistryRead | r)
-
-_registryRead :: Proxy "registryRead"
-_registryRead = Proxy
-
--- | An effect for writing registry resources, like manifests, metadata, and
--- | package sets.
-type REGISTRY_WRITE r = (registryWrite :: RegistryWrite | r)
-
-_registryWrite :: Proxy "registryWrite"
-_registryWrite = Proxy
-
--- | An effect for reading and writing registry resources.
-type REGISTRY r = (REGISTRY_READ + REGISTRY_WRITE + r)
+newtype RegistryWrite = RegistryWrite
+  { writeManifest :: Manifest -> Eff None String Unit
+  , deleteManifest :: PackageName -> Version -> Eff None String Unit
+  , writeMetadata :: PackageName -> Metadata -> Eff None String Unit
+  , writePackageSet :: PackageSet -> String -> Eff None String Unit
+  , mirrorPackageSet :: PackageSet -> Eff None String Unit
+  }
 
 -- | Read a manifest from the manifest index
-readManifest :: forall r. PackageName -> Version -> Run (REGISTRY_READ + EXCEPT String + r) (Maybe Manifest)
-readManifest name version = Except.rethrow =<< Run.lift _registryRead (ReadManifest name version identity)
+readManifest :: forall s. Has RegistryRead s => PackageName -> Version -> Eff s String (Maybe Manifest)
+readManifest name version = Eff.call \(RegistryRead ops) -> ops.readManifest name version
 
 -- | Write a manifest to the manifest index
-writeManifest :: forall r. Manifest -> Run (REGISTRY_WRITE + EXCEPT String + r) Unit
-writeManifest manifest = Except.rethrow =<< Run.lift _registryWrite (WriteManifest manifest identity)
+writeManifest :: forall s. Has RegistryWrite s => Manifest -> Eff s String Unit
+writeManifest manifest = Eff.call \(RegistryWrite ops) -> ops.writeManifest manifest
 
 -- | Delete a manifest from the manifest index
-deleteManifest :: forall r. PackageName -> Version -> Run (REGISTRY_WRITE + EXCEPT String + r) Unit
-deleteManifest name version = Except.rethrow =<< Run.lift _registryWrite (DeleteManifest name version identity)
+deleteManifest :: forall s. Has RegistryWrite s => PackageName -> Version -> Eff s String Unit
+deleteManifest name version = Eff.call \(RegistryWrite ops) -> ops.deleteManifest name version
 
 -- | Read the entire manifest index
-readAllManifests :: forall r. Run (REGISTRY_READ + EXCEPT String + r) ManifestIndex
-readAllManifests = Except.rethrow =<< Run.lift _registryRead (ReadAllManifests identity)
+readAllManifests :: forall s. Has RegistryRead s => Eff s String ManifestIndex
+readAllManifests = Eff.call \(RegistryRead ops) -> ops.readAllManifests
 
 -- | Read the registry metadata for a package
-readMetadata :: forall r. PackageName -> Run (REGISTRY_READ + EXCEPT String + r) (Maybe Metadata)
-readMetadata name = Except.rethrow =<< Run.lift _registryRead (ReadMetadata name identity)
+readMetadata :: forall s. Has RegistryRead s => PackageName -> Eff s String (Maybe Metadata)
+readMetadata name = Eff.call \(RegistryRead ops) -> ops.readMetadata name
 
 -- | Write the registry metadata for a package
-writeMetadata :: forall r. PackageName -> Metadata -> Run (REGISTRY_WRITE + EXCEPT String + r) Unit
-writeMetadata name metadata = Except.rethrow =<< Run.lift _registryWrite (WriteMetadata name metadata identity)
+writeMetadata :: forall s. Has RegistryWrite s => PackageName -> Metadata -> Eff s String Unit
+writeMetadata name metadata = Eff.call \(RegistryWrite ops) -> ops.writeMetadata name metadata
 
 -- | Read the registry metadata for all packages
-readAllMetadata :: forall r. Run (REGISTRY_READ + EXCEPT String + r) (Map PackageName Metadata)
-readAllMetadata = Except.rethrow =<< Run.lift _registryRead (ReadAllMetadata identity)
+readAllMetadata :: forall s. Has RegistryRead s => Eff s String (Map PackageName Metadata)
+readAllMetadata = Eff.call \(RegistryRead ops) -> ops.readAllMetadata
 
 -- | Read the latest package set from the registry
-readLatestPackageSet :: forall r. Run (REGISTRY_READ + EXCEPT String + r) (Maybe PackageSet)
-readLatestPackageSet = Except.rethrow =<< Run.lift _registryRead (ReadLatestPackageSet identity)
+readLatestPackageSet :: forall s. Has RegistryRead s => Eff s String (Maybe PackageSet)
+readLatestPackageSet = Eff.call \(RegistryRead ops) -> ops.readLatestPackageSet
 
 -- | Write a package set to the registry
-writePackageSet :: forall r. PackageSet -> String -> Run (REGISTRY_WRITE + EXCEPT String + r) Unit
-writePackageSet set message = Except.rethrow =<< Run.lift _registryWrite (WritePackageSet set message identity)
+writePackageSet :: forall s. Has RegistryWrite s => PackageSet -> String -> Eff s String Unit
+writePackageSet set message = Eff.call \(RegistryWrite ops) -> ops.writePackageSet set message
 
 -- | Read all package sets from the registry
-readAllPackageSets :: forall r. Run (REGISTRY_READ + EXCEPT String + r) (Map Version PackageSet)
-readAllPackageSets = Except.rethrow =<< Run.lift _registryRead (ReadAllPackageSets identity)
+readAllPackageSets :: forall s. Has RegistryRead s => Eff s String (Map Version PackageSet)
+readAllPackageSets = Eff.call \(RegistryRead ops) -> ops.readAllPackageSets
 
 -- | Mirror a package set to the legacy package-sets repo
-mirrorPackageSet :: forall r. PackageSet -> Run (REGISTRY_WRITE + EXCEPT String + r) Unit
-mirrorPackageSet set = Except.rethrow =<< Run.lift _registryWrite (MirrorPackageSet set identity)
+mirrorPackageSet :: forall s. Has RegistryWrite s => PackageSet -> Eff s String Unit
+mirrorPackageSet set = Eff.call \(RegistryWrite ops) -> ops.mirrorPackageSet set
 
-interpretRead :: forall r a. (RegistryRead ~> Run r) -> Run (REGISTRY_READ + r) a -> Run r a
-interpretRead handler = Run.interpret (Run.on _registryRead handler Run.send)
+-- | The read and write services share complete snapshots of the two checkouts.
+newtype CacheRef = CacheRef (Ref { manifests :: Maybe ManifestIndex, metadata :: Maybe (Map PackageName Metadata) })
 
-interpretWrite :: forall r a. (RegistryWrite ~> Run r) -> Run (REGISTRY_WRITE + r) a -> Run r a
-interpretWrite handler = Run.interpret (Run.on _registryWrite handler Run.send)
+newCacheRef :: forall m. MonadEffect m => m CacheRef
+newCacheRef = liftEffect $ CacheRef <$> Ref.new { manifests: Nothing, metadata: Nothing }
+
+cacheManifests :: forall s e. CacheRef -> ManifestIndex -> Eff s e Unit
+cacheManifests (CacheRef ref) index = Eff.liftEffect $ Ref.modify_ (_ { manifests = Just index }) ref
+
+-- A single entry can update a full snapshot, but must never seed one.
+cacheMetadataEntry :: forall s e. CacheRef -> PackageName -> Metadata -> Eff s e Unit
+cacheMetadataEntry (CacheRef ref) name metadata = Eff.liftEffect $ Ref.modify_
+  (\cache -> cache { metadata = Map.insert name metadata <$> cache.metadata })
+  ref
 
 -- | A legend for repositories that can be fetched and committed to.
 data RepoKey
@@ -246,7 +249,7 @@ repoPath env = case _ of
 
 -- | Get the repository at the given key, recording whether the pull or clone
 -- | had any effect (ie. if the repo was already up-to-date).
-pull :: forall r. RegistryEnv -> RepoKey -> Run (LOG + AFF + EFFECT + r) (Either String GitResult)
+pull :: forall s. Has Log s => RegistryEnv -> RepoKey -> Eff s String GitResult
 pull env repoKey = do
   let
     path = repoPath env repoKey
@@ -254,93 +257,101 @@ pull env repoKey = do
     fetchLatest = do
       Log.debug $ "Fetching repo at path " <> path
       -- First, we need to verify whether we should clone or pull.
-      Run.liftAff (Aff.attempt (FS.Aff.stat path)) >>= case _ of
+      Iris.fromAff (Aff.attempt (FS.Aff.stat path)) >>= case _ of
         -- When the repository doesn't exist at the given file path we can go
         -- straight to a clone.
         Left _ -> do
           let formatted = address.owner <> "/" <> address.repo
           let url = "https://github.com/" <> formatted <> ".git"
           Log.debug $ "Didn't find " <> formatted <> " locally, cloning..."
-          Run.liftAff (Git.gitCLI [ "clone", url, path ] Nothing) >>= case _ of
+          Iris.fromAff (Git.gitCLI [ "clone", url, path ] Nothing) >>= case _ of
             Left err -> do
               Log.error $ "Failed to git clone repo " <> url <> " due to a git error: " <> err
-              pure $ Left $ "Could not read the repository at " <> formatted
+              Eff.fail $ "Could not read the repository at " <> formatted
             Right _ ->
-              pure $ Right Git.Changed
+              pure Git.Changed
 
         -- If it does, then we should pull.
         Right _ -> do
           Log.debug $ "Found repo at path " <> path <> ", pulling latest."
-          result <- Git.gitPull { address, pullMode: env.pull } path
-          pure result
+          Git.gitPull { address, pullMode: env.pull } path
 
   -- Check if the repo directory exists before consulting the debouncer.
   -- This ensures that if the scratch directory is deleted (e.g., for test
   -- isolation), we always re-clone rather than returning a stale NoChange.
-  repoExists <- Run.liftAff $ Aff.attempt (FS.Aff.stat path)
+  repoExists <- Iris.fromAff $ Aff.attempt (FS.Aff.stat path)
   case repoExists of
     Left _ -> do
       -- Repo doesn't exist, bypass debouncer entirely and clone fresh
-      result <- fetchLatest
-      now <- nowUTC
-      Run.liftEffect $ Ref.modify_ (Map.insert path now) env.debouncer
-      pure result
+      result <- Eff.attempt fetchLatest
+      now <- Eff.liftEffect nowUTC
+      Eff.liftEffect $ Ref.modify_ (Map.insert path now) env.debouncer
+      either Eff.fail pure result
     Right _ -> do
       -- Repo exists, check debouncer
-      now <- nowUTC
-      debouncers <- Run.liftEffect $ Ref.read env.debouncer
+      now <- Eff.liftEffect nowUTC
+      debouncers <- Eff.liftEffect $ Ref.read env.debouncer
       case Map.lookup path debouncers of
         -- We will be behind the upstream by at most this amount of time.
         Just prev | DateTime.diff now prev <= Duration.Minutes 1.0 ->
-          pure $ Right Git.NoChange
+          pure Git.NoChange
         -- If we didn't debounce, then we should fetch the upstream.
         _ -> do
-          result <- fetchLatest
-          Run.liftEffect $ Ref.modify_ (Map.insert path now) env.debouncer
-          pure result
+          result <- Eff.attempt fetchLatest
+          Eff.liftEffect $ Ref.modify_ (Map.insert path now) env.debouncer
+          either Eff.fail pure result
 
--- | Handle the REGISTRY_READ effect by downloading the registry and
--- | registry-index repositories locally and reading their contents from disk.
--- |
--- | This handler uses the same memory-only cache as the write handler: we do
--- | not want to cache on the file system or other storage because the handlers
--- | rely on the registry Git repositories instead.
-handleRead :: forall r a. RegistryEnv -> RegistryRead a -> Run (LOG + AFF + EFFECT + r) a
-handleRead env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef) <<< case _ of
-  ReadManifest name version reply -> do
+pullRegistry :: forall s. Has Log s => RegistryEnv -> String -> Eff s String GitResult
+pullRegistry env resource = Eff.mapError
+  (append ("Could not read " <> resource <> " because the registry repo could not be checked: "))
+  (pull env RegistryRepo)
+
+-- | Read from the registry and registry-index checkouts, refreshing the shared
+-- | in-memory cache when a pull changes their contents.
+liveRead :: forall s e. Has Log s => RegistryEnv -> Eff s e RegistryRead
+liveRead env = do
+  services <- Eff.capture @Log
+  pure $ RegistryRead
+    { readManifest: \name version -> Eff.provide services (loadManifest name version)
+    , readAllManifests: Eff.provide services loadManifests
+    , readMetadata: \name -> Eff.provide services (loadMetadata name)
+    , readAllMetadata: Eff.provide services loadAllMetadata
+    , readLatestPackageSet: Eff.provide services loadLatestPackageSet
+    , readAllPackageSets: Eff.provide services loadAllPackageSets
+    }
+  where
+  CacheRef cache = env.cacheRef
+
+  loadManifest name version = do
     let formatted = formatPackageVersion name version
-    handleRead env (ReadAllManifests identity) >>= case _ of
-      Left error -> pure $ reply $ Left error
-      Right index -> case ManifestIndex.lookup name version index of
-        Nothing -> do
-          Log.debug $ "Did not find manifest for " <> formatted <> " in memory cache or local registry repo checkout."
-          pure $ reply $ Right Nothing
-        Just manifest -> do
-          pure $ reply $ Right $ Just manifest
+    index <- loadManifests
+    let manifest = ManifestIndex.lookup name version index
+    when (isNothing manifest) do
+      Log.debug $ "Did not find manifest for " <> formatted <> " in memory cache or local registry repo checkout."
+    pure manifest
 
-  ReadAllManifests reply -> map (map reply) Except.runExcept do
+  loadManifests = do
     let
       refreshIndex = do
         let indexPath = repoPath env ManifestIndexRepo
         index <- readManifestIndexFromDisk indexPath
-        Cache.put _registryCache AllManifests index
+        cacheManifests env.cacheRef index
         pure index
 
-    pull env ManifestIndexRepo >>= case _ of
-      Left error ->
-        Except.throw $ "Could not read manifests because the manifest index repo could not be checked: " <> error
-      Right Git.NoChange -> do
-        cache <- Cache.get _registryCache AllManifests
-        case cache of
+    result <- Eff.mapError (append "Could not read manifests because the manifest index repo could not be checked: ") (pull env ManifestIndexRepo)
+    case result of
+      Git.NoChange -> do
+        { manifests } <- Eff.liftEffect $ Ref.read cache
+        case manifests of
           Nothing -> do
             Log.info "No cached manifest index, reading from disk..."
             refreshIndex
           Just cached -> pure cached
-      Right Git.Changed -> do
+      Git.Changed -> do
         Log.info "Manifest index has changed, replacing cache..."
         refreshIndex
 
-  ReadMetadata name reply -> map (map reply) Except.runExcept do
+  loadMetadata name = do
     let printedName = PackageName.print name
     let dir = repoPath env RegistryRepo
 
@@ -350,20 +361,20 @@ handleRead env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef
       -- Attempt to read and decode the metadata file from the local checkout.
       readMetadataFromDisk = do
         Log.debug $ "Reading metadata for " <> printedName <> " from disk because it is not available in cache."
-        Run.liftAff (Aff.attempt (FS.Aff.readTextFile UTF8 path)) >>= case _ of
+        Iris.fromAff (Aff.attempt (FS.Aff.readTextFile UTF8 path)) >>= case _ of
           Left fsError -> do
             Log.debug $ "Could not find metadata file for package " <> printedName <> ": " <> Aff.message fsError
             pure Nothing
           Right contents -> case JSON.parse contents of
             Left jsonError ->
-              Except.throw $ Array.fold
+              Eff.fail $ Array.fold
                 [ "Found metadata file for " <> printedName <> " at path " <> path
                 , ", but the file is not valid JSON: " <> jsonError
                 , "\narising from contents:\n" <> contents
                 ]
             Right parsed -> case CJ.decode Metadata.codec parsed of
               Left decodeError -> do
-                Except.throw $ Array.fold
+                Eff.fail $ Array.fold
                   [ "Found metadata file for " <> printedName <> " at path " <> path
                   , ", but could not decode the JSON" <> CJ.DecodeError.print decodeError
                   , "\narising from contents:\n" <> contents
@@ -372,12 +383,10 @@ handleRead env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef
                 Log.debug $ "Successfully read metadata for " <> printedName <> " from path " <> path
                 pure (Just metadata)
 
-    pull env RegistryRepo >>= case _ of
-      Left error ->
-        Except.throw $ "Could not read metadata because the registry repo could not be checked: " <> error
-
-      Right Git.NoChange -> do
-        Cache.get _registryCache AllMetadata >>= case _ of
+    pullRegistry env "metadata" >>= case _ of
+      Git.NoChange -> do
+        snapshot <- Eff.liftEffect $ Ref.read cache
+        case snapshot.metadata of
           Nothing -> readMetadataFromDisk
           Just allMetadata -> case Map.lookup name allMetadata of
             Nothing -> do
@@ -389,66 +398,61 @@ handleRead env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef
                 Just metadata -> do
                   Log.debug $ "Read metadata for " <> printedName <> " from path " <> path
                   Log.debug $ "Updating metadata cache to insert entry."
-                  Cache.put _registryCache AllMetadata (Map.insert name metadata allMetadata)
+                  cacheMetadataEntry env.cacheRef name metadata
                   pure $ Just metadata
 
             Just cached ->
               pure $ Just cached
 
-      Right Git.Changed -> do
+      Git.Changed -> do
         Log.info "Registry repo has changed, clearing metadata cache..."
-        Cache.delete _registryCache AllMetadata
+        Eff.liftEffect $ Ref.modify_ (_ { metadata = Nothing }) cache
         readMetadataFromDisk
 
-  ReadAllMetadata reply -> map (map reply) Except.runExcept do
+  loadAllMetadata = do
     let
       refreshMetadata = do
         let dir = repoPath env RegistryRepo
         let metadataDir = Path.concat [ dir, Constants.metadataDirectory ]
         Log.info $ "Reading metadata for all packages from directory " <> metadataDir
         allMetadata <- readAllMetadataFromDisk metadataDir
-        Cache.put _registryCache AllMetadata allMetadata
+        Eff.liftEffect $ Ref.modify_ (_ { metadata = Just allMetadata }) cache
         pure allMetadata
 
-    pull env RegistryRepo >>= case _ of
-      Left error ->
-        Except.throw $ "Could not read metadata because the registry repo could not be checked: " <> error
-      Right Git.NoChange -> do
-        Cache.get _registryCache AllMetadata >>= case _ of
+    pullRegistry env "metadata" >>= case _ of
+      Git.NoChange -> do
+        { metadata } <- Eff.liftEffect $ Ref.read cache
+        case metadata of
           Nothing -> do
             Log.info "No cached metadata map, reading from disk..."
             refreshMetadata
           Just cached ->
             pure cached
-      Right Git.Changed -> do
+      Git.Changed -> do
         Log.info "Registry repo has changed, replacing metadata cache..."
         refreshMetadata
 
-  ReadLatestPackageSet reply -> map (map reply) Except.runExcept do
-    pull env RegistryRepo >>= case _ of
-      Left error -> Except.throw $ "Could not read package sets because the registry repo could not be checked: " <> error
-      Right _ -> pure unit
+  loadLatestPackageSet = do
+    _ <- pullRegistry env "package sets"
     let dir = repoPath env RegistryRepo
     let packageSetsDir = Path.concat [ dir, Constants.packageSetsDirectory ]
     Log.info $ "Reading latest package set from directory " <> packageSetsDir
     versions <- listPackageSetVersions packageSetsDir
     case Array.last (Array.sort versions) of
       Nothing ->
-        Except.throw $ "Could not read latest package set because no package sets exist in local directory " <> packageSetsDir
+        Eff.fail $ "Could not read latest package set because no package sets exist in local directory " <> packageSetsDir
       Just version -> do
         let printed = Version.print version
         let path = Path.concat [ packageSetsDir, printed <> ".json" ]
-        Run.liftAff (readJsonFile PackageSet.codec path) >>= case _ of
+        Iris.fromAff (readJsonFile PackageSet.codec path) >>= case _ of
           Left error ->
-            Except.throw $ "Could not read package set " <> printed <> " from local path " <> path <> ": " <> error
+            Eff.fail $ "Could not read package set " <> printed <> " from local path " <> path <> ": " <> error
           Right set -> do
             Log.debug $ "Successfully read package set " <> printed
             pure $ Just set
 
-  ReadAllPackageSets reply -> map (map reply) Except.runExcept do
-    pull env RegistryRepo >>= case _ of
-      Left error -> Except.throw $ "Could not read package sets because the registry repo could not be checked: " <> error
-      Right _ -> pure unit
+  loadAllPackageSets = do
+    _ <- pullRegistry env "package sets"
     let dir = repoPath env RegistryRepo
     let packageSetsDir = Path.concat [ dir, Constants.packageSetsDirectory ]
     Log.info $ "Reading all package sets from directory " <> packageSetsDir
@@ -456,7 +460,7 @@ handleRead env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef
     decoded <- for versions \version -> do
       let printed = Version.print version
       let path = Path.concat [ packageSetsDir, printed <> ".json" ]
-      map (bimap (Tuple version) (Tuple version)) $ Run.liftAff (readJsonFile PackageSet.codec path)
+      map (bimap (Tuple version) (Tuple version)) $ Iris.fromAff (readJsonFile PackageSet.codec path)
     let results = partitionEithers decoded
     case results.fail of
       [] -> do
@@ -467,116 +471,104 @@ handleRead env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef
         Log.warn $ "Some package sets could not be read and were skipped: " <> Array.foldMap format xs
         pure $ Map.fromFoldable results.success
 
--- | Handle the REGISTRY_WRITE effect by writing registry resources to disk.
--- | Writes can optionally commit and push to the upstream Git repository.
--- |
--- | This handler uses the same memory-only cache as the read handler.
-handleWrite :: forall r a. RegistryEnv -> RegistryWrite a -> Run (GITHUB + LOG + AFF + EFFECT + r) a
-handleWrite env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRef) <<< case _ of
-  WriteManifest manifest@(Manifest { name, version }) reply -> map (map reply) Except.runExcept do
+-- | Write resources to disk and optionally commit and push to the upstream.
+liveWrite :: forall s e. Has (RegistryRead & GitHub & Log) s => RegistryEnv -> Eff s e RegistryWrite
+liveWrite env = do
+  services <- Eff.capture @(RegistryRead & GitHub & Log)
+  pure $ RegistryWrite
+    { writeManifest: \manifest -> Eff.provide services (saveManifest manifest)
+    , deleteManifest: \name version -> Eff.provide services (removeManifest name version)
+    , writeMetadata: \name metadata -> Eff.provide services (saveMetadata name metadata)
+    , writePackageSet: \set message -> Eff.provide services (savePackageSet set message)
+    , mirrorPackageSet: \set -> Eff.provide services (mirrorLegacyPackageSet set)
+    }
+  where
+  saveManifest manifest@(Manifest { name, version }) = do
     let formatted = formatPackageVersion name version
     Log.info $ "Writing manifest for " <> formatted <> ":\n" <> printJson Manifest.codec manifest
-    index <- Except.rethrow =<< handleRead env (ReadAllManifests identity)
+    index <- readAllManifests
     case ManifestIndex.insert ManifestIndex.ConsiderRanges manifest index of
       Left error ->
-        Except.throw $ Array.fold
+        Eff.fail $ Array.fold
           [ "Can't insert " <> formatted <> " into manifest index because it has unsatisfied dependencies:"
           , printJson (Internal.Codec.packageMap Range.codec) error
           ]
       Right updated -> do
-        result <- writeCommitPush (CommitManifestEntry name) \indexPath -> do
-          ManifestIndex.insertIntoEntryFile indexPath manifest >>= case _ of
-            Left error -> Except.throw $ "Could not insert manifest for " <> formatted <> " into its entry file in WriteManifest: " <> error
-            Right _ -> pure $ Just $ "Update manifest for " <> formatted
+        result <- writeCommitPush "Failed to write and commit manifest: " (CommitManifestEntry name) \indexPath -> do
+          Iris.fromAff (ManifestIndex.insertIntoEntryFile indexPath manifest) >>= case _ of
+            Left error -> Eff.fail $ "Could not insert manifest for " <> formatted <> " into its entry file in WriteManifest: " <> error
+            Right _ -> pure $ "Update manifest for " <> formatted
         case result of
-          Left error -> Except.throw $ "Failed to write and commit manifest: " <> error
-          Right r -> do
-            case r of
-              Git.NoChange -> Log.info "Did not commit manifest because it did not change."
-              Git.Changed -> Log.info "Wrote and committed manifest."
-            Cache.put _registryCache AllManifests updated
+          Git.NoChange -> Log.info "Did not commit manifest because it did not change."
+          Git.Changed -> Log.info "Wrote and committed manifest."
+        cacheManifests env.cacheRef updated
 
-  DeleteManifest name version reply -> map (map reply) Except.runExcept do
+  removeManifest name version = do
     let formatted = formatPackageVersion name version
     Log.info $ "Deleting manifest for " <> formatted
-    index <- Except.rethrow =<< handleRead env (ReadAllManifests identity)
+    index <- readAllManifests
     case ManifestIndex.delete ManifestIndex.ConsiderRanges name version index of
       Left error ->
-        Except.throw $ Array.fold
+        Eff.fail $ Array.fold
           [ "Can't delete " <> formatted <> " from manifest index because it would produce unsatisfied dependencies:"
           , printJson (Internal.Codec.packageMap (Internal.Codec.versionMap (Internal.Codec.packageMap Range.codec))) error
           ]
       Right updated -> do
-        commitResult <- writeCommitPush (CommitManifestEntry name) \indexPath -> do
-          ManifestIndex.removeFromEntryFile indexPath name version >>= case _ of
-            Left error -> Except.throw $ "Could not remove manifest for " <> formatted <> " from its entry file in DeleteManifest: " <> error
-            Right _ -> pure $ Just $ "Remove manifest entry for " <> formatted
+        commitResult <- writeCommitPush "Failed to delete and commit manifest: " (CommitManifestEntry name) \indexPath -> do
+          Iris.fromAff (ManifestIndex.removeFromEntryFile indexPath name version) >>= case _ of
+            Left error -> Eff.fail $ "Could not remove manifest for " <> formatted <> " from its entry file in DeleteManifest: " <> error
+            Right _ -> pure $ "Remove manifest entry for " <> formatted
         case commitResult of
-          Left error -> Except.throw $ "Failed to delete and commit manifest: " <> error
-          Right r -> do
-            case r of
-              Git.NoChange ->
-                Log.info "Did not commit manifest because it already didn't exist."
-              Git.Changed ->
-                Log.info "Wrote and committed manifest."
-            Cache.put _registryCache AllManifests updated
+          Git.NoChange -> Log.info "Did not commit manifest because it already didn't exist."
+          Git.Changed -> Log.info "Wrote and committed manifest."
+        cacheManifests env.cacheRef updated
 
-  WriteMetadata name metadata reply -> map (map reply) Except.runExcept do
+  saveMetadata name metadata = do
     let printedName = PackageName.print name
     Log.info $ "Writing metadata for " <> printedName
     Log.debug $ printJson Metadata.codec metadata
-    commitResult <- writeCommitPush (CommitMetadataEntry name) \dir -> do
+    commitResult <- writeCommitPush "Failed to write and commit metadata: " (CommitMetadataEntry name) \dir -> do
       let path = Path.concat [ dir, Constants.metadataDirectory, printedName <> ".json" ]
-      Run.liftAff (Aff.attempt (writeJsonFile Metadata.codec path metadata)) >>= case _ of
-        Left fsError -> Except.throw $ "Failed to write metadata for " <> printedName <> " to path " <> path <> " do to an fs error: " <> Aff.message fsError
-        Right _ -> pure $ Just $ "Update metadata for " <> printedName
+      Iris.fromAff (Aff.attempt (writeJsonFile Metadata.codec path metadata)) >>= case _ of
+        Left fsError -> Eff.fail $ "Failed to write metadata for " <> printedName <> " to path " <> path <> " do to an fs error: " <> Aff.message fsError
+        Right _ -> pure $ "Update metadata for " <> printedName
     case commitResult of
-      Left error -> Except.throw $ "Failed to write and commit metadata: " <> error
-      Right r -> do
-        case r of
-          Git.NoChange ->
-            Log.info "Did not commit metadata because it was unchanged."
-          Git.Changed ->
-            Log.info "Wrote and committed metadata."
-        cache <- Cache.get _registryCache AllMetadata
-        for_ cache \cached ->
-          Cache.put _registryCache AllMetadata (Map.insert name metadata cached)
+      Git.NoChange -> Log.info "Did not commit metadata because it was unchanged."
+      Git.Changed -> Log.info "Wrote and committed metadata."
+    cacheMetadataEntry env.cacheRef name metadata
 
-  WritePackageSet set@(PackageSet { version }) message reply -> map (map reply) Except.runExcept do
-    pull env RegistryRepo >>= case _ of
-      Left error -> Except.throw $ "Could not read package sets because the registry repo could not be checked: " <> error
-      Right _ -> pure unit
+  savePackageSet set@(PackageSet { version }) message = do
+    _ <- pullRegistry env "package sets"
     let name = Version.print version
     Log.info $ "Writing package set " <> name
-    commitResult <- writeCommitPush (CommitPackageSet version) \dir -> do
+    commitResult <- writeCommitPush "Failed to write and commit package set: " (CommitPackageSet version) \dir -> do
       let path = Path.concat [ dir, Constants.packageSetsDirectory, name <> ".json" ]
-      Run.liftAff (Aff.attempt (writeJsonFile PackageSet.codec path set)) >>= case _ of
-        Left fsError -> Except.throw $ "Failed to write package set " <> name <> " to path " <> path <> " do to an fs error: " <> Aff.message fsError
-        Right _ -> pure $ Just message
+      Iris.fromAff (Aff.attempt (writeJsonFile PackageSet.codec path set)) >>= case _ of
+        Left fsError -> Eff.fail $ "Failed to write package set " <> name <> " to path " <> path <> " do to an fs error: " <> Aff.message fsError
+        Right _ -> pure message
     case commitResult of
-      Left error -> Except.throw $ "Failed to write and commit package set: " <> error
-      Right Git.NoChange -> Log.info "Did not commit package set because it was unchanged."
-      Right Git.Changed -> Log.info "Wrote and committed package set."
+      Git.NoChange -> Log.info "Did not commit package set because it was unchanged."
+      Git.Changed -> Log.info "Wrote and committed package set."
 
   -- https://github.com/purescript/package-sets/blob/psc-0.15.4-20220829/release.sh
   -- https://github.com/purescript/package-sets/blob/psc-0.15.4-20220829/update-latest-compatible-sets.sh
-  MirrorPackageSet set@(PackageSet { version }) reply -> map (map reply) Except.runExcept do
+  mirrorLegacyPackageSet set@(PackageSet { version }) = do
     let name = Version.print version
     Log.info $ "Mirroring legacy package set " <> name <> " to the legacy package sets repo"
 
-    manifests <- Except.rethrow =<< handleRead env (ReadAllManifests identity)
+    manifests <- readAllManifests
 
     Log.debug $ "Converting package set..."
     converted <- case Legacy.PackageSet.convertPackageSet manifests set of
-      Left error -> Except.throw $ "Failed to convert package set " <> name <> " to a legacy package set: " <> error
+      Left error -> Eff.fail $ "Failed to convert package set " <> name <> " to a legacy package set: " <> error
       Right converted -> pure converted
 
     let printedTag = Legacy.PackageSet.printPscTag converted.tag
     let legacyRepo = repoAddress env LegacyPackageSetsRepo
 
-    packageSetsTags <- GitHub.listTags legacyRepo >>= case _ of
+    packageSetsTags <- Eff.attempt (GitHub.listTags legacyRepo) >>= case _ of
       Left githubError ->
-        Except.throw $ Array.fold
+        Eff.fail $ Array.fold
           [ "Could not mirror package set " <> name
           , " because fetching tags from the legacy package-sets repo ("
           , legacyRepo.owner <> "/" <> legacyRepo.repo
@@ -585,7 +577,7 @@ handleWrite env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRe
       Right tags -> pure $ Set.fromFoldable $ map _.name tags
 
     when (Set.member printedTag packageSetsTags) do
-      Except.throw $ "Could not mirror package set " <> name <> " because the tag " <> printedTag <> " already exists."
+      Eff.fail $ "Could not mirror package set " <> name <> " because the tag " <> printedTag <> " already exists."
 
     -- We need to write three files to the package sets repository:
     --
@@ -603,10 +595,10 @@ handleWrite env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRe
     let files = [ latestSetsPath, packagesJsonPath, dhallPath ]
     let compilerKey = (un PscTag converted.tag).compiler
 
-    commitFilesResult <- writeCommitPush (CommitLegacyPackageSets files) \legacyPath -> do
+    commitFilesResult <- writeCommitPush "Failed to commit to legacy registry:" (CommitLegacyPackageSets files) \legacyPath -> do
       latestCompatibleSets <- do
-        latestSets <- Run.liftAff (readJsonFile Legacy.PackageSet.latestCompatibleSetsCodec (Path.concat [ legacyPath, latestSetsPath ])) >>= case _ of
-          Left err -> Except.throw $ "Could not mirror package set because reading the latest compatible sets file from " <> latestSetsPath <> " failed: " <> err
+        latestSets <- Iris.fromAff (readJsonFile Legacy.PackageSet.latestCompatibleSetsCodec (Path.concat [ legacyPath, latestSetsPath ])) >>= case _ of
+          Left err -> Eff.fail $ "Could not mirror package set because reading the latest compatible sets file from " <> latestSetsPath <> " failed: " <> err
           Right parsed -> pure parsed
 
         case Map.lookup compilerKey latestSets of
@@ -628,26 +620,25 @@ handleWrite env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRe
       -- Next we need to write the files that will be pushed to the package-sets repo
       Log.debug $ "Writing " <> dhallPath
       let fullDhallPath = Path.concat [ legacyPath, dhallPath ]
-      Run.liftAff $ FS.Aff.writeTextFile UTF8 fullDhallPath (Legacy.PackageSet.printDhall converted.packageSet <> "\n")
+      Iris.fromAff $ FS.Aff.writeTextFile UTF8 fullDhallPath (Legacy.PackageSet.printDhall converted.packageSet <> "\n")
 
       Log.debug $ "Writing " <> packagesJsonPath
       let fullPackagesJsonPath = Path.concat [ legacyPath, packagesJsonPath ]
-      Run.liftAff $ writeJsonFile legacyPackageSetCodec fullPackagesJsonPath converted.packageSet
+      Iris.fromAff $ writeJsonFile legacyPackageSetCodec fullPackagesJsonPath converted.packageSet
 
       Log.debug $ "Writing " <> latestSetsPath
       let fullLatestSetsPath = Path.concat [ legacyPath, latestSetsPath ]
-      Run.liftAff $ writeJsonFile Legacy.PackageSet.latestCompatibleSetsCodec fullLatestSetsPath latestCompatibleSets
+      Iris.fromAff $ writeJsonFile Legacy.PackageSet.latestCompatibleSetsCodec fullLatestSetsPath latestCompatibleSets
 
-      pure $ Just $ "Update to the " <> name <> " package set."
+      pure $ "Update to the " <> name <> " package set."
 
     case commitFilesResult of
-      Left error -> Except.throw $ "Failed to commit to legacy registry:" <> error
-      Right Git.NoChange -> Log.info "Did not commit legacy registry files because nothing has changed."
-      Right Git.Changed -> do
+      Git.NoChange -> Log.info "Did not commit legacy registry files because nothing has changed."
+      Git.Changed -> do
         Log.info "Committed legacy registry files."
         -- Now that we've written and pushed our commit, we also need to push some
         -- tags to trigger the legacy package sets release workflow.
-        tagResult <- tagAndPush LegacyPackageSetsRepo do
+        tagResult <- Eff.mapError (append "Failed to push tags to legacy registry: ") $ tagAndPush LegacyPackageSetsRepo do
           -- We push the stable tag (ie. just a compiler version) if one does not yet
           -- exist, and we always push the full tag.
           let stable = Version.print compilerKey
@@ -656,42 +647,34 @@ handleWrite env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRe
             , if Set.member stable packageSetsTags then Nothing else Just stable
             ]
         case tagResult of
-          Left error ->
-            Except.throw $ "Failed to push tags to legacy registry: " <> error
-          Right Git.NoChange ->
+          Git.NoChange ->
             Log.warn $ "Tried to push tags to legacy registry, but there was no effect (they already existed)."
-          Right Git.Changed ->
+          Git.Changed ->
             Log.info "Pushed new tags to legacy registry."
-  where
+
   -- | Write a file to the repository associated with the commit key, given a
   -- | callback that takes the file path of the repository on disk, writes the
   -- | file(s), and returns a commit message which is used to commit to the
   -- | repository. The result is pushed upstream.
-  writeCommitPush :: CommitKey -> (FilePath -> Run _ (Maybe String)) -> Run _ (Either String GitResult)
-  writeCommitPush commitKey write = do
+  writeCommitPush :: forall r. Has Log r => String -> CommitKey -> (FilePath -> Eff r String String) -> Eff r String GitResult
+  writeCommitPush gitError commitKey write = do
     let repoKey = commitKeyToRepoKey commitKey
-    pull env repoKey >>= case _ of
-      Left error -> pure (Left error)
-      Right _ -> do
-        let path = repoPath env repoKey
-        write path >>= case _ of
-          Nothing -> pure $ Left $ "Failed to write file(s) to " <> path
-          Just message -> commit commitKey message >>= case _ of
-            Left error -> pure (Left error)
-            Right _ -> push repoKey
+    _ <- Eff.mapError (append gitError) (pull env repoKey)
+    message <- write (repoPath env repoKey)
+    Eff.mapError (append gitError) (commit commitKey message *> push repoKey)
 
   -- | Tag the repository with the given tags and push the result upstream.
-  tagAndPush :: RepoKey -> Array String -> Run _ (Either String GitResult)
+  tagAndPush :: forall r. Has Log r => RepoKey -> Array String -> Eff r String GitResult
   tagAndPush key refs = do
-    results <- traverse (tag key) refs
+    results <- traverse (Eff.attempt <<< tag key) refs
     let partition = partitionEithers results
     case Array.uncons partition.fail of
       Nothing | Array.any (_ == Git.Changed) partition.success -> pushTags key
-      Nothing -> pure (Right Git.NoChange)
-      Just { head } -> pure (Left head)
+      Nothing -> pure Git.NoChange
+      Just { head } -> Eff.fail head
 
   -- | Commit the file(s) indicated by the commit key with a commit message.
-  commit :: CommitKey -> String -> Run _ (Either String GitResult)
+  commit :: forall r. Has Log r => CommitKey -> String -> Eff r String GitResult
   commit commitKey message' = do
     let
       repoKey = commitKeyToRepoKey commitKey
@@ -701,69 +684,63 @@ handleWrite env = Cache.interpret _registryCache (Cache.handleMemory env.cacheRe
     case env.write of
       ReadOnly -> do
         Log.info $ "Skipping commit to repo " <> formatted <> " because write mode is 'ReadOnly'."
-        pure $ Right Git.NoChange
-      CommitAs committer -> do
-        result <- Git.gitCommit { committer, address, commit: commitKeyToPaths commitKey, message } (repoPath env repoKey)
-        pure result
+        pure Git.NoChange
+      CommitAs committer ->
+        Git.gitCommit { committer, address, commit: commitKeyToPaths commitKey, message } (repoPath env repoKey)
 
   -- | Push the repository at the given key, recording whether the push had any
   -- | effect (ie. if the repo was already up-to-date).
-  push :: RepoKey -> Run _ (Either String GitResult)
+  push :: forall r. Has Log r => RepoKey -> Eff r String GitResult
   push repoKey = do
     let address = repoAddress env repoKey
     let formatted = address.owner <> "/" <> address.repo
     case env.write of
       ReadOnly -> do
         Log.info $ "Skipping push to repo " <> formatted <> " because write mode is 'ReadOnly'."
-        pure $ Right Git.NoChange
-      CommitAs committer -> do
-        result <- Git.gitPush { address, committer } (repoPath env repoKey)
-        pure result
+        pure Git.NoChange
+      CommitAs committer ->
+        Git.gitPush { address, committer } (repoPath env repoKey)
 
   -- | Tag the repository at the given key at its current commit with the tag
-  tag :: RepoKey -> String -> Run _ (Either String GitResult)
+  tag :: forall r. Has Log r => RepoKey -> String -> Eff r String GitResult
   tag repoKey ref = do
     let address = repoAddress env repoKey
     let formatted = address.owner <> "/" <> address.repo
     case env.write of
       ReadOnly -> do
         Log.info $ "Skipping push to repo " <> formatted <> " because write mode is 'ReadOnly'."
-        pure $ Right Git.NoChange
+        pure Git.NoChange
       CommitAs committer -> do
-        result <- Except.runExcept do
-          let cwd = repoPath env repoKey
-          existingTags <- Git.withGit cwd [ "tag", "--list" ] \error ->
-            "Failed to list tags in local checkout " <> cwd <> ": " <> error
-          if Array.elem ref $ String.split (String.Pattern "\n") existingTags then do
-            Log.warn $ "Tag " <> ref <> " already exists."
-            pure Git.NoChange
-          else do
-            _ <- Git.withGit cwd [ "config", "user.name", committer.name ] \error ->
-              "Failed to configure git user name as " <> committer.name <> " in " <> cwd <> ": " <> error
-            _ <- Git.withGit cwd [ "config", "user.email", "<" <> committer.email <> ">" ] \error ->
-              "Failed to configure git user email as " <> committer.email <> " in " <> cwd <> ": " <> error
-            _ <- Git.withGit cwd [ "tag", ref ] \error ->
-              "Failed to create new tag " <> ref <> " in local checkout " <> cwd <> ": " <> error
-            pure Git.Changed
-        pure result
+        let cwd = repoPath env repoKey
+        existingTags <- Git.withGit cwd [ "tag", "--list" ] \error ->
+          "Failed to list tags in local checkout " <> cwd <> ": " <> error
+        if Array.elem ref $ String.split (String.Pattern "\n") existingTags then do
+          Log.warn $ "Tag " <> ref <> " already exists."
+          pure Git.NoChange
+        else do
+          _ <- Git.withGit cwd [ "config", "user.name", committer.name ] \error ->
+            "Failed to configure git user name as " <> committer.name <> " in " <> cwd <> ": " <> error
+          _ <- Git.withGit cwd [ "config", "user.email", "<" <> committer.email <> ">" ] \error ->
+            "Failed to configure git user email as " <> committer.email <> " in " <> cwd <> ": " <> error
+          _ <- Git.withGit cwd [ "tag", ref ] \error ->
+            "Failed to create new tag " <> ref <> " in local checkout " <> cwd <> ": " <> error
+          pure Git.Changed
 
   -- | Push the repository tags at the given key to its upstream.
-  pushTags :: RepoKey -> Run _ (Either String GitResult)
+  pushTags :: forall r. Has Log r => RepoKey -> Eff r String GitResult
   pushTags repoKey = do
     let address = repoAddress env repoKey
     let formatted = address.owner <> "/" <> address.repo
     case env.write of
       ReadOnly -> do
         Log.info $ "Skipping push to repo " <> formatted <> " because write mode is 'ReadOnly'."
-        pure $ Right Git.NoChange
+        pure Git.NoChange
       CommitAs committer -> do
-        result <- Except.runExcept do
-          let cwd = repoPath env repoKey
-          let Git.AuthOrigin authOrigin = Git.mkAuthOrigin address committer
-          output <- Git.withGit cwd [ "push", "--tags", authOrigin ] \error ->
-            "Failed to push tags in local checkout " <> cwd <> ": " <> error
-          if String.contains (String.Pattern "Everything up-to-date") output then pure Git.NoChange else pure Git.Changed
-        pure result
+        let cwd = repoPath env repoKey
+        let Git.AuthOrigin authOrigin = Git.mkAuthOrigin address committer
+        output <- Git.withGit cwd [ "push", "--tags", authOrigin ] \error ->
+          "Failed to push tags in local checkout " <> cwd <> ": " <> error
+        if String.contains (String.Pattern "Everything up-to-date") output then pure Git.NoChange else pure Git.Changed
 
 appendJobIdToCommitMessage :: Maybe JobId -> String -> String
 appendJobIdToCommitMessage maybeJobId message = case maybeJobId of
@@ -771,9 +748,9 @@ appendJobIdToCommitMessage maybeJobId message = case maybeJobId of
   Just jobId -> message <> "\n\nJob ID: " <> unwrap jobId
 
 -- | Given the file path of a local manifest index on disk, read its contents.
-readManifestIndexFromDisk :: forall r. FilePath -> Run (LOG + EXCEPT String + AFF + EFFECT + r) ManifestIndex
+readManifestIndexFromDisk :: forall s. Has Log s => FilePath -> Eff s String ManifestIndex
 readManifestIndexFromDisk root = do
-  paths <- FastGlob.match' root [ "**/*" ] { include: FastGlob.FilesOnly, ignore: [ "config.json", "README.md" ] }
+  paths <- Iris.fromAff $ FastGlob.match' root [ "**/*" ] { include: FastGlob.FilesOnly, ignore: [ "config.json", "README.md" ] }
 
   let
     packages = do
@@ -786,12 +763,12 @@ readManifestIndexFromDisk root = do
       , Array.foldMap (\(Tuple path err) -> "\n  - " <> path <> ": " <> err) packages.fail
       ]
 
-  entries <- map partitionEithers $ for packages.success (ManifestIndex.readEntryFile root)
+  entries <- Iris.fromAff $ map partitionEithers $ for packages.success (ManifestIndex.readEntryFile root)
   case entries.fail of
     [] -> case ManifestIndex.fromSet ManifestIndex.ConsiderRanges $ Set.fromFoldable $ Array.foldMap NonEmptyArray.toArray entries.success of
       Left errors -> do
         Log.debug $ "Could not read a valid manifest index from entry files: " <> Array.foldMap (Array.foldMap (\(Manifest { name, version }) -> "\n  - " <> formatPackageVersion name version) <<< NonEmptyArray.toArray) entries.success
-        Except.throw $ append "Unable to read manifest index (some packages are not satisfiable): " $ Array.foldMap (append "\n  - ") do
+        Eff.fail $ append "Unable to read manifest index (some packages are not satisfiable): " $ Array.foldMap (append "\n  - ") do
           Tuple name versions <- Map.toUnfoldable errors
           Tuple version dependency <- Map.toUnfoldable versions
           let
@@ -805,14 +782,14 @@ readManifestIndexFromDisk root = do
         pure index
 
     failed ->
-      Except.throw $ append "Unable to read manifest index (some package entries cannot be decoded): " $ Array.foldMap (append "\n  - ") failed
+      Eff.fail $ append "Unable to read manifest index (some package entries cannot be decoded): " $ Array.foldMap (append "\n  - ") failed
 
 -- | Given the file path of a directory of metadata on disk, read its contents.
-readAllMetadataFromDisk :: forall r. FilePath -> Run (LOG + EXCEPT String + AFF + r) (Map PackageName Metadata)
+readAllMetadataFromDisk :: forall s. Has Log s => FilePath -> Eff s String (Map PackageName Metadata)
 readAllMetadataFromDisk metadataDir = do
-  files <- Run.liftAff (Aff.attempt (FS.Aff.readdir metadataDir)) >>= case _ of
+  files <- Iris.fromAff (Aff.attempt (FS.Aff.readdir metadataDir)) >>= case _ of
     Left err ->
-      Except.throw $ "Could not metadata for all packages from path " <> metadataDir <> " due to an fs error: " <> Aff.message err
+      Eff.fail $ "Could not metadata for all packages from path " <> metadataDir <> " due to an fs error: " <> Aff.message err
     Right paths ->
       pure paths
 
@@ -824,29 +801,29 @@ readAllMetadataFromDisk metadataDir = do
 
   let packages = partitionEithers (map parsePath files)
   unless (Array.null packages.fail) do
-    Except.throw $ Array.fold
+    Eff.fail $ Array.fold
       [ "Could not read metadata for all packages becauses some entries in the metadata directory are not valid package names:"
       , Array.foldMap (\(Tuple path err) -> "\n  - " <> path <> ": " <> err) packages.fail
       ]
 
-  entries <- Run.liftAff $ map partitionEithers $ for packages.success \name -> do
+  entries <- Iris.fromAff $ map partitionEithers $ for packages.success \name -> do
     result <- readJsonFile Metadata.codec (Path.concat [ metadataDir, PackageName.print name <> ".json" ])
     pure $ bimap (Tuple name) (Tuple name) result
 
   unless (Array.null entries.fail) do
-    Except.throw $ append "Could not read metadata for all packages because the metadata directory is invalid (some package metadata cannot be decoded):" $ Array.foldMap (\(Tuple name err) -> "\n  - " <> PackageName.print name <> ": " <> err) entries.fail
+    Eff.fail $ append "Could not read metadata for all packages because the metadata directory is invalid (some package metadata cannot be decoded):" $ Array.foldMap (\(Tuple name err) -> "\n  - " <> PackageName.print name <> ": " <> err) entries.fail
 
   Log.debug "Successfully read metadata entries."
   pure $ Map.fromFoldable entries.success
 
 -- List all package set versions found in the package sets directory by reading
 -- each package set filename.
-listPackageSetVersions :: forall r. FilePath -> Run (LOG + EXCEPT String + AFF + r) (Array Version)
+listPackageSetVersions :: forall s. Has Log s => FilePath -> Eff s String (Array Version)
 listPackageSetVersions packageSetsDir = do
   Log.debug "Reading all package set versions..."
-  files <- Run.liftAff (Aff.attempt (FS.Aff.readdir packageSetsDir)) >>= case _ of
+  files <- Iris.fromAff (Aff.attempt (FS.Aff.readdir packageSetsDir)) >>= case _ of
     Left fsError ->
-      Except.throw $ "Failed to read package set directory at path " <> packageSetsDir <> " due to an fs error: " <> Aff.message fsError
+      Eff.fail $ "Failed to read package set directory at path " <> packageSetsDir <> " due to an fs error: " <> Aff.message fsError
     Right paths ->
       pure paths
 

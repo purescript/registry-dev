@@ -14,7 +14,6 @@ package:
     - codec
     - codec-json
     - console
-    - const
     - control
     - datetime
     - dodo-printer
@@ -23,7 +22,6 @@ package:
     - either
     - enums
     - exceptions
-    - exists
     - fetch
     - filterable
     - foldable-traversable
@@ -62,14 +60,12 @@ package:
     - refs
     - registry-foreign
     - registry-lib
-    - run
     - safe-coerce
     - strings
     - transformers
     - tuples
     - typelevel-prelude
     - unicode
-    - unsafe-coerce
     - uuidv4
   test:
     main: Test.Registry.Main

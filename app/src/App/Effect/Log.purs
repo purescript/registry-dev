@@ -1,29 +1,26 @@
--- | A general logging effect suitable for recording events as they happen in
--- | the application, including debugging logs. Use the `notice` level to report
--- | important events to registry users (these are posted as GitHub comments).
 module Registry.App.Effect.Log where
 
 import Registry.App.Prelude
 
 import Ansi.Codes (GraphicsParam)
-import Data.Array as Array
 import Data.Formatter.DateTime as Formatter.DateTime
 import Dodo (Doc)
 import Dodo as Dodo
 import Dodo.Ansi as Ansi
 import Effect.Aff as Aff
 import Effect.Class.Console as Console
+import Iris.Effect (class Has, None)
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import Node.FS.Aff as FS.Aff
 import Registry.API.V1 (JobId, LogLevel(..), printLogLevel)
+import Registry.App.Iris.Aff as Iris
 import Registry.App.SQLite (SQLite)
 import Registry.App.SQLite as SQLite
 import Registry.Internal.Format as Internal.Format
 import Registry.PackageName as PackageName
 import Registry.Range as Range
 import Registry.Version as Version
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Type.Proxy (Proxy(..))
 
 class Loggable a where
   toLog :: a -> Doc GraphicsParam
@@ -43,43 +40,34 @@ instance Loggable Version where
 instance Loggable Range where
   toLog = toLog <<< Range.print
 
-data Log a = Log LogLevel (Doc GraphicsParam) a
+newtype Log = Log (forall e. LogLevel -> Doc GraphicsParam -> Eff None e Unit)
 
-derive instance Functor Log
+instance Semigroup Log where
+  append (Log first) (Log second) = Log \level msg -> first level msg *> second level msg
 
--- | An effect for recording logs about events in the application
-type LOG r = (log :: Log | r)
+instance Monoid Log where
+  mempty = Log \_ _ -> pure unit
 
-_log :: Proxy "log"
-_log = Proxy
+log :: forall s e a. Has Log s => Loggable a => LogLevel -> a -> Eff s e Unit
+log level message = Eff.call \(Log write) -> write level (toLog message)
 
-log :: forall a r. Loggable a => LogLevel -> a -> Run (LOG + r) Unit
-log level message = Run.lift _log (Log level (toLog message) unit)
+debug :: forall s e a. Has Log s => Loggable a => a -> Eff s e Unit
+debug = log Debug
 
-debug :: forall a r. Loggable a => a -> Run (LOG + r) Unit
-debug = log Debug <<< toLog
+info :: forall s e a. Has Log s => Loggable a => a -> Eff s e Unit
+info = log Info
 
-info :: forall a r. Loggable a => a -> Run (LOG + r) Unit
-info = log Info <<< toLog
+warn :: forall s e a. Has Log s => Loggable a => a -> Eff s e Unit
+warn = log Warn
 
-warn :: forall a r. Loggable a => a -> Run (LOG + r) Unit
-warn = log Warn <<< toLog
+notice :: forall s e a. Has Log s => Loggable a => a -> Eff s e Unit
+notice = log Notice
 
-notice :: forall a r. Loggable a => a -> Run (LOG + r) Unit
-notice = log Notice <<< toLog
+error :: forall s e a. Has Log s => Loggable a => a -> Eff s e Unit
+error = log Error
 
-error :: forall a r. Loggable a => a -> Run (LOG + r) Unit
-error = log Error <<< toLog
-
-interpret :: forall a r. (Log ~> Run r) -> Run (LOG + r) a -> Run r a
-interpret handler = Run.interpret (Run.on _log handler Run.send)
-
--- | Write logs to the terminal only.
-handleTerminal :: forall a r. LogVerbosity -> Log a -> Run (EFFECT + r) a
-handleTerminal verbosity (Log level message next) = Run.liftEffect (writeTerminal verbosity level message) $> next
-
-writeTerminal :: LogVerbosity -> LogLevel -> Doc GraphicsParam -> Effect Unit
-writeTerminal verbosity level message = do
+terminal :: LogVerbosity -> Log
+terminal verbosity = Log \level message -> Eff.liftEffect do
   let
     printed = Dodo.print Ansi.ansiGraphics Dodo.twoSpaces $ case level of
       Debug -> Ansi.foreground Ansi.Blue message
@@ -93,50 +81,19 @@ writeTerminal verbosity level message = do
     Normal -> when (level /= Debug) (Console.log printed)
     Verbose -> Console.log printed
 
--- | Write logs to the specified logfile.
-handleFs :: forall a r. LogVerbosity -> FilePath -> Log a -> Run (AFF + EFFECT + r) a
-handleFs verbosity logfile action = case action of
-  Log level message next -> do
-    let
-      attemptWrite = do
-        now <- nowUTC
+file :: FilePath -> Log
+file logfile = Log \level message -> Iris.fromAff do
+  now <- nowUTC
+  let
+    time = Formatter.DateTime.format Internal.Format.iso8601DateTime now
+    prefix = Dodo.text $ "[" <> time <> " " <> printLogLevel level <> "] "
+    formatted = Dodo.print Dodo.plainText Dodo.twoSpaces (prefix <> message <> Dodo.break)
+  Aff.attempt (FS.Aff.appendTextFile UTF8 logfile formatted) >>= case _ of
+    Left err -> Console.error $ "LOG ERROR: Failed to write to file " <> logfile <> ": " <> Aff.message err
+    Right _ -> pure unit
 
-        let
-          time = Formatter.DateTime.format Internal.Format.iso8601DateTime now
-          formatted = Dodo.print Dodo.plainText Dodo.twoSpaces $ Array.fold
-            [ Dodo.text "["
-            , Dodo.text time
-            , Dodo.space
-            , Dodo.text (printLogLevel level)
-            , Dodo.text "]"
-            , Dodo.space
-            , message
-            , Dodo.break
-            ]
-
-        Run.liftAff (Aff.attempt (FS.Aff.appendTextFile UTF8 logfile formatted)) >>= case _ of
-          Left err -> Console.error $ "LOG ERROR: Failed to write to file " <> logfile <> ": " <> Aff.message err
-          Right _ -> pure unit
-
-    case verbosity of
-      Quiet -> pure unit
-      Normal -> when (level /= Debug) attemptWrite
-      Verbose -> attemptWrite
-
-    pure next
-
-type LogDbEnv =
-  { db :: SQLite
-  , job :: JobId
-  }
-
--- | Handle a log by recording it in the database.
-handleDb :: forall a r. LogDbEnv -> Log a -> Run (EFFECT + r) a
-handleDb env = case _ of
-  Log level message next -> do
-    timestamp <- nowUTC
-    let
-      msg = Dodo.print Dodo.plainText Dodo.twoSpaces (toLog message)
-      row = { timestamp, level, jobId: env.job, message: msg }
-    Run.liftEffect $ SQLite.insertLogLine env.db row
-    pure next
+job :: SQLite -> JobId -> Log
+job db jobId = Log \level doc -> Eff.liftEffect do
+  timestamp <- nowUTC
+  let message = Dodo.print Dodo.plainText Dodo.twoSpaces doc
+  SQLite.insertLogLine db { timestamp, level, message, jobId }

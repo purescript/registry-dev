@@ -7,20 +7,20 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.String as String
 import Data.String.CodeUnits as CodeUnits
 import Effect.Aff (Milliseconds(..))
+import Iris.Effect (class Has)
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import Node.ChildProcess.Types (Exit(..))
 import Node.Library.Execa as Execa
 import Parsing as Parsing
 import Parsing.Combinators as Parsing.Combinators
 import Parsing.String as Parsing.String
 import Parsing.String.Basic as Parsing.String.Basic
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.Octokit (GitHubToken(..))
 import Registry.Foreign.Octokit as Octokit
-import Run (AFF, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 import Safe.Coerce (coerce)
 
 -- | Check if a git error message indicates a transient network issue that may succeed on retry.
@@ -151,15 +151,15 @@ gitCLIWithRetry args cwd = do
     Failed err -> pure $ Left err
     Succeeded result -> pure $ Right result
 
-withGit :: forall r. FilePath -> Array String -> (String -> String) -> Run (AFF + EXCEPT String + r) String
-withGit cwd args onError = Run.liftAff (gitCLI args (Just cwd)) >>= case _ of
-  Left error -> Except.throw (onError error)
+withGit :: forall s. FilePath -> Array String -> (String -> String) -> Eff s String String
+withGit cwd args onError = Iris.fromAff (gitCLI args (Just cwd)) >>= case _ of
+  Left error -> Eff.fail (onError error)
   Right stdout -> pure stdout
 
 -- | Like withGit, but retries on transient network errors.
-withGitRetry :: forall r. FilePath -> Array String -> (String -> String) -> Run (AFF + EXCEPT String + r) String
-withGitRetry cwd args onError = Run.liftAff (gitCLIWithRetry args (Just cwd)) >>= case _ of
-  Left error -> Except.throw (onError error)
+withGitRetry :: forall s. FilePath -> Array String -> (String -> String) -> Eff s String String
+withGitRetry cwd args onError = Iris.fromAff (gitCLIWithRetry args (Just cwd)) >>= case _ of
+  Left error -> Eff.fail (onError error)
   Right stdout -> pure stdout
 
 type GitPullArgs =
@@ -169,8 +169,8 @@ type GitPullArgs =
 
 -- | Attempt to fetch a repository to the given file path; if it already
 -- | exists there, use the provided pull mode to resolve changes.
-gitPull :: forall r. GitPullArgs -> FilePath -> Run (LOG + AFF + r) (Either String GitResult)
-gitPull { address: { owner, repo }, pullMode } cwd = Except.runExcept do
+gitPull :: forall s. Has Log s => GitPullArgs -> FilePath -> Eff s String GitResult
+gitPull { address: { owner, repo }, pullMode } cwd = do
   let exec = withGit cwd
   let inRepoErr error = " in local checkout " <> cwd <> ": " <> error
   let formatted = owner <> "/" <> repo
@@ -223,7 +223,7 @@ gitPull { address: { owner, repo }, pullMode } cwd = Except.runExcept do
           Log.debug $ "Pulled the latest changes for " <> formatted
 
         OnlyClean | not isClean ->
-          Except.throw do
+          Eff.fail do
             "Not pulling changes for " <> formatted <> " because the local checkout is dirty and only-clean mode was specified."
 
         OnlyClean -> do
@@ -258,8 +258,8 @@ type GitCommitArgs =
   }
 
 -- | Commit file(s) at the given commit key to the given repository.
-gitCommit :: forall r. GitCommitArgs -> FilePath -> Run (LOG + AFF + r) (Either String GitResult)
-gitCommit { address: { owner, repo }, committer, commit, message } cwd = Except.runExcept do
+gitCommit :: forall s. Has Log s => GitCommitArgs -> FilePath -> Eff s String GitResult
+gitCommit { address: { owner, repo }, committer, commit, message } cwd = do
   let formatted = owner <> "/" <> repo
   let exec = withGit cwd
   let inRepoErr error = " in local checkout " <> cwd <> ": " <> error
@@ -275,7 +275,7 @@ gitCommit { address: { owner, repo }, committer, commit, message } cwd = Except.
     Current -> pure unit
     Ahead n -> Log.warn do
       "Ahead of origin by " <> show n <> " commits in local checkout of " <> cwd <> ", something may be wrong."
-    Behind n -> Except.throw do
+    Behind n -> Eff.fail do
       "Behind of origin by " <> show n <> " commits in local checkout of " <> cwd <> ", committing would cause issues."
 
   -- Then we ensure the commit metadata will match the expected committer
@@ -313,8 +313,8 @@ type GitPushArgs =
   }
 
 -- | Push to the indicated repository
-gitPush :: forall r. GitPushArgs -> FilePath -> Run (LOG + AFF + r) (Either String GitResult)
-gitPush { address, committer } cwd = Except.runExcept do
+gitPush :: forall s. Has Log s => GitPushArgs -> FilePath -> Eff s String GitResult
+gitPush { address, committer } cwd = do
   -- First we fetch the origin to make sure we're up-to-date.
   status <- gitStatus cwd
   when (status.branch `Array.notElem` [ "main", "master" ]) do
@@ -356,7 +356,7 @@ type ParsedStatus =
   , dirty :: Maybe (NonEmptyArray String)
   }
 
-gitStatus :: forall r. FilePath -> Run (LOG + AFF + EXCEPT String + r) ParsedStatus
+gitStatus :: forall s. FilePath -> Eff s String ParsedStatus
 gitStatus cwd = do
   let exec = withGit cwd
   let inRepoErr error = " in local checkout " <> cwd <> ": " <> error
@@ -373,9 +373,9 @@ gitStatus cwd = do
     "Failed to check status " <> inRepoErr error
 
   case Array.uncons (String.split (String.Pattern "\n") statusOutput) of
-    Nothing -> Except.throw "Output of git status did not contain any text."
+    Nothing -> Eff.fail "Output of git status did not contain any text."
     Just { head, tail } -> case Parsing.runParser head gitStatusParser of
-      Left error -> Except.throw $ "Could not parse git status " <> head <> inRepoErr (Parsing.parseErrorMessage error)
+      Left error -> Eff.fail $ "Could not parse git status " <> head <> inRepoErr (Parsing.parseErrorMessage error)
       Right { origin, branch, status } -> pure { origin, branch, status, dirty: NonEmptyArray.fromArray tail }
 
 -- | The result of a 'git status' command, which can be used to determine whether

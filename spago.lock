@@ -13,7 +13,6 @@
             "codec",
             "codec-json",
             "console",
-            "const",
             "control",
             "datetime",
             "dodo-printer",
@@ -22,7 +21,6 @@
             "either",
             "enums",
             "exceptions",
-            "exists",
             "fetch",
             "filterable",
             "foldable-traversable",
@@ -61,14 +59,12 @@
             "refs",
             "registry-foreign",
             "registry-lib",
-            "run",
             "safe-coerce",
             "strings",
             "transformers",
             "tuples",
             "typelevel-prelude",
             "unicode",
-            "unsafe-coerce",
             "uuidv4"
           ]
         },
@@ -106,7 +102,6 @@
             "registry-scripts",
             "registry-test-utils",
             "routing-duplex",
-            "run",
             "spec",
             "spec-node",
             "strings",
@@ -292,7 +287,6 @@
             "registry-foreign",
             "registry-lib",
             "registry-test-utils",
-            "run",
             "strings"
           ]
         },

@@ -19,6 +19,7 @@ import ArgParse.Basic as Arg
 import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
+import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Map as Map
 import Data.Set as Set
@@ -28,29 +29,28 @@ import Effect.Aff as Aff
 import Effect.Class.Console as Console
 import Fetch (Method(..))
 import Fetch as Fetch
+import Iris.Effect (class Has, type (&))
+import Iris.Effect.Assembly as Assembly
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import JSON as JSON
 import Node.Path as Path
 import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache as Cache
-import Registry.App.Effect.Env (RESOURCE_ENV)
 import Registry.App.Effect.Env as Env
-import Registry.App.Effect.GitHub (GITHUB)
+import Registry.App.Effect.GitHub (GitHub, GitHubEnv)
 import Registry.App.Effect.GitHub as GitHub
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
-import Registry.App.Effect.Registry (REGISTRY_READ)
+import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Iris.Aff as Iris
 import Registry.App.Legacy.LenientVersion as LenientVersion
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
 import Registry.Operation as Operation
 import Registry.PackageName as PackageName
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 
 data Mode = DryRun | Submit
 
@@ -79,14 +79,16 @@ main = launchAff_ do
   resourceEnv <- Env.lookupResourceEnv
   token <- Env.lookupRequired Env.githubToken
 
-  githubCacheRef <- Cache.newCacheRef
-  registryCacheRef <- Cache.newCacheRef
+  githubCacheRef <- GitHub.newCacheRef
+  registryCacheRef <- Registry.newCacheRef
   let cache = Path.concat [ scratchDir, ".cache" ]
 
   octokit <- Octokit.newOctokit token resourceEnv.githubApiUrl
   debouncer <- Registry.newDebouncer
 
   let
+    githubEnv = { octokit, cache, ref: githubCacheRef, githubApiUrl: resourceEnv.githubApiUrl }
+
     registryEnv :: Registry.RegistryEnv
     registryEnv =
       { jobId: Nothing
@@ -98,26 +100,26 @@ main = launchAff_ do
       , cacheRef: registryCacheRef
       }
 
-  runDailyImport mode resourceEnv.registryApiUrl
-    # Except.runExcept
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # GitHub.interpret (GitHub.handle { octokit, cache, ref: githubCacheRef })
-    # Log.interpret (Log.handleTerminal Verbose)
-    # Env.runResourceEnv resourceEnv
-    # Run.runBaseAff'
-    >>= case _ of
-      Left err -> do
-        Console.error $ "Error: " <> err
-        liftEffect $ Process.exit' 1
-      Right _ -> pure unit
+  runDailyImport Verbose registryEnv githubEnv mode resourceEnv.registryApiUrl >>= case _ of
+    Left err -> do
+      Console.error $ "Error: " <> err
+      liftEffect $ Process.exit' 1
+    Right _ -> pure unit
 
-type DailyImportEffects = (REGISTRY_READ + GITHUB + LOG + RESOURCE_ENV + EXCEPT String + AFF + EFFECT + ())
+runDailyImport :: LogVerbosity -> Registry.RegistryEnv -> GitHubEnv -> Mode -> URL -> Aff (Either String Unit)
+runDailyImport verbosity registryEnv githubEnv mode url = do
+  let
+    services = Assembly.closed Assembly.do
+      Assembly.provide (Log.terminal verbosity)
+      Assembly.service (Registry.liveRead registryEnv)
+      Assembly.service (GitHub.live githubEnv)
+  Iris.toAff $ Assembly.run services (importDaily nowUTC mode url)
 
-runDailyImport :: Mode -> URL -> Run DailyImportEffects Unit
-runDailyImport mode registryApiUrl = do
+importDaily :: forall s. Has (RegistryRead & GitHub & Log) s => Effect DateTime -> Mode -> URL -> Eff s String Unit
+importDaily clock mode registryApiUrl = do
   Log.info "Daily Importer: checking for new package versions..."
 
-  now <- Run.liftEffect nowUTC
+  now <- Eff.liftEffect clock
   let since = fromMaybe now $ DateTime.adjust (Hours (-24.0)) now
 
   allMetadata <- Registry.readAllMetadata
@@ -131,7 +133,7 @@ runDailyImport mode registryApiUrl = do
       GitHub { owner, repo } -> do
         let address = { owner, repo }
         -- First, check if there are any recent commits
-        GitHub.listCommitsSince address since >>= case _ of
+        Eff.attempt (GitHub.listCommitsSince address since) >>= case _ of
           Left err -> do
             Log.debug $ "Failed to fetch commits for " <> PackageName.print name <> ": " <> Octokit.printGitHubError err
             pure 0
@@ -142,7 +144,7 @@ runDailyImport mode registryApiUrl = do
           Right recentCommitShas -> do
             let recentShas = Set.fromFoldable recentCommitShas
             -- There are recent commits, now fetch tags to see if any point to them
-            GitHub.listTags address >>= case _ of
+            Eff.attempt (GitHub.listTags address) >>= case _ of
               Left err -> do
                 Log.debug $ "Failed to fetch tags for " <> PackageName.print name <> ": " <> Octokit.printGitHubError err
                 pure 0
@@ -178,7 +180,7 @@ findNewVersions tags recentShas publishedVersions = Array.catMaybes $ tags <#> \
 
 -- | Submit a publish job for a new package version. The compiler is not specified; the registry
 -- | API will discover the latest compatible compiler based on the package's dependencies.
-submitPublishJob :: Mode -> URL -> PackageName -> Version -> String -> Run DailyImportEffects Boolean
+submitPublishJob :: forall s e. Has Log s => Mode -> URL -> PackageName -> Version -> String -> Eff s e Boolean
 submitPublishJob mode registryApiUrl name version ref = do
   let formatted = formatPackageVersion name version
 
@@ -200,7 +202,7 @@ submitPublishJob mode registryApiUrl name version ref = do
 
     Submit -> do
       Log.info $ "Submitting publish job for " <> formatted
-      result <- Run.liftAff $ submitJob (registryApiUrl <> "/v1/publish") payload
+      result <- Iris.fromAff $ submitJob (registryApiUrl <> "/v1/publish") payload
       case result of
         Left err -> do
           Log.error $ "Failed to submit publish job for " <> formatted <> ": " <> err

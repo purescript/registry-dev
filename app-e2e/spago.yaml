@@ -24,7 +24,6 @@ package:
     - registry-scripts
     - registry-test-utils
     - routing-duplex
-    - run
     - spec
     - spec-node
     - strings

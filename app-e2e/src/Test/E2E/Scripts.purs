@@ -16,10 +16,8 @@ import Node.Path as Path
 import Node.Process as Process
 import Registry.API.V1 (Job(..))
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub as GitHub
-import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry as Registry
 import Registry.Foreign.Octokit as Octokit
 import Registry.Location (Location(..))
@@ -32,8 +30,6 @@ import Registry.Scripts.PackageTransferrer as PackageTransferrer
 import Registry.Test.Assert as Assert
 import Registry.Test.Utils as Utils
 import Registry.Version as Version
-import Run as Run
-import Run.Except as Except
 import Test.E2E.Support.Client as Client
 import Test.E2E.Support.Env (E2E, E2ESpec)
 import Test.Spec as Spec
@@ -159,9 +155,7 @@ type GitHubScriptSetup =
   { privateKey :: String
   , resourceEnv :: Env.ResourceEnv
   , registryEnv :: Registry.RegistryEnv
-  , octokit :: Octokit.Octokit
-  , cache :: FilePath
-  , githubCacheRef :: Cache.CacheRef
+  , githubEnv :: GitHub.GitHubEnv
   }
 
 setupRegistryScript :: E2E RegistryScriptSetup
@@ -169,7 +163,7 @@ setupRegistryScript = do
   { stateDir } <- ask
   liftEffect $ Process.chdir stateDir
   resourceEnv <- liftEffect Env.lookupResourceEnv
-  registryCacheRef <- liftAff Cache.newCacheRef
+  registryCacheRef <- liftAff Registry.newCacheRef
   debouncer <- liftAff Registry.newDebouncer
   let
     registryEnv :: Registry.RegistryEnv
@@ -189,23 +183,17 @@ setupGitHubScript = do
   { stateDir, privateKey } <- ask
   { resourceEnv, registryEnv } <- setupRegistryScript
   token <- liftEffect $ Env.lookupRequired Env.githubToken
-  githubCacheRef <- liftAff Cache.newCacheRef
+  ref <- liftAff GitHub.newCacheRef
   let cache = Path.concat [ stateDir, "scratch", ".cache" ]
   octokit <- liftAff $ Octokit.newOctokit token resourceEnv.githubApiUrl
-  pure { privateKey, resourceEnv, registryEnv, octokit, cache, githubCacheRef }
+  let githubEnv = { octokit, cache, ref, githubApiUrl: resourceEnv.githubApiUrl }
+  pure { privateKey, resourceEnv, registryEnv, githubEnv }
 
 -- | Run the DailyImporter script in Submit mode
 runDailyImporterScript :: E2E Unit
 runDailyImporterScript = do
-  { resourceEnv, registryEnv, octokit, cache, githubCacheRef } <- setupGitHubScript
-  result <- liftAff
-    $ DailyImporter.runDailyImport DailyImporter.Submit resourceEnv.registryApiUrl
-    # Except.runExcept
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # GitHub.interpret (GitHub.handle { octokit, cache, ref: githubCacheRef })
-    # Log.interpret (Log.handleTerminal Quiet)
-    # Env.runResourceEnv resourceEnv
-    # Run.runBaseAff'
+  { resourceEnv, registryEnv, githubEnv } <- setupGitHubScript
+  result <- liftAff $ DailyImporter.runDailyImport Quiet registryEnv githubEnv DailyImporter.Submit resourceEnv.registryApiUrl
   case result of
     Left err -> liftAff $ Aff.throwError $ Aff.error $ "DailyImporter failed: " <> err
     Right _ -> pure unit
@@ -213,15 +201,8 @@ runDailyImporterScript = do
 -- | Run the PackageTransferrer script in Submit mode
 runPackageTransferrerScript :: E2E Unit
 runPackageTransferrerScript = do
-  { privateKey, resourceEnv, registryEnv, octokit, cache, githubCacheRef } <- setupGitHubScript
-  result <- liftAff
-    $ PackageTransferrer.runPackageTransferrer PackageTransferrer.Submit (Just privateKey) resourceEnv.registryApiUrl
-    # Except.runExcept
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # GitHub.interpret (GitHub.handle { octokit, cache, ref: githubCacheRef })
-    # Log.interpret (Log.handleTerminal Quiet)
-    # Env.runResourceEnv resourceEnv
-    # Run.runBaseAff'
+  { privateKey, resourceEnv, registryEnv, githubEnv } <- setupGitHubScript
+  result <- liftAff $ PackageTransferrer.runPackageTransferrer Quiet registryEnv githubEnv PackageTransferrer.Submit (Just privateKey) resourceEnv.registryApiUrl
   case result of
     Left err -> liftAff $ Aff.throwError $ Aff.error $ "PackageTransferrer failed: " <> err
     Right _ -> pure unit

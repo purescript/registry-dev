@@ -11,19 +11,21 @@ import Data.String as String
 import Data.String.NonEmpty as NonEmptyString
 import Data.String.Pattern (Pattern(..), Replacement(..))
 import Effect.Aff as Aff
-import Effect.Class.Console as Console
 import Effect.Ref as Ref
+import Iris.Effect (class Has, type (&))
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
-import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.API (LicenseValidationError(..), validateLicense)
 import Registry.App.API as API
-import Registry.App.Effect.Env as Env
-import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Pursuit as Pursuit
+import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Effect.Storage (Storage)
 import Registry.App.Effect.Storage as Storage
+import Registry.App.Iris.Aff as Iris
 import Registry.App.Legacy.Types (RawPackageName(..))
 import Registry.Constants as Constants
 import Registry.Foreign.FSExtra as FS.Extra
@@ -34,12 +36,9 @@ import Registry.Location (Location(..))
 import Registry.Operation (PublishData)
 import Registry.PackageName as PackageName
 import Registry.Test.Assert as Assert
-import Registry.Test.Assert.Run as Assert.Run
+import Registry.Test.Assert.Eff as Test.Eff
 import Registry.Test.Utils as Utils
 import Registry.Version as Version
-import Run (EFFECT, Run)
-import Run as Run
-import Run.Except as Except
 import Test.Spec as Spec
 
 -- | The environment accessible to each assertion in the test suite, derived
@@ -50,7 +49,8 @@ import Test.Spec as Spec
 -- | retrying against the same environment without special production code.
 type PipelineEnv =
   { workdir :: FilePath
-  , failurePlan :: Ref (Array Assert.Run.TestFailure)
+  , dhallTypes :: FilePath
+  , failurePlan :: Ref (Array Test.Eff.TestFailure)
   , metadata :: Ref (Map PackageName Metadata)
   , initialMetadata :: Map PackageName Metadata
   , index :: Ref ManifestIndex
@@ -75,12 +75,20 @@ effectPublishArgs =
   , resolutions: Nothing
   }
 
+expectPublishFailure :: forall s. Has API.PublishServices s => FilePath -> String -> Eff s String Unit
+expectPublishFailure dhallTypes expected = do
+  Eff.attempt (API.publish dhallTypes effectPublishArgs) >>= case _ of
+    Left error | String.contains (Pattern expected) error -> pure unit
+    Left error -> Eff.fail $ "Expected a publish error containing '" <> expected <> "' but got: " <> error
+    Right _ -> Eff.fail $ "Expected publishing to fail with '" <> expected <> "'."
+
 assertPublicationState
-  :: forall r
-   . PackageName
+  :: forall s
+   . Has (RegistryRead & Storage) s
+  => PackageName
   -> Version
   -> { manifest :: Boolean, metadata :: Boolean, storage :: Boolean }
-  -> Run (Registry.REGISTRY_READ + Storage.STORAGE + Except.EXCEPT String + r) Unit
+  -> Eff s String Unit
 assertPublicationState name version expected = do
   storedVersions <- Storage.query name
   maybeMetadata <- Registry.readMetadata name
@@ -92,37 +100,15 @@ assertPublicationState name version expected = do
       Just (Metadata { published }) -> Map.member version published
     actualManifest = isJust maybeManifest
   unless (actualStorage == expected.storage) do
-    Except.throw $ "Expected storage presence to be " <> show expected.storage <> " but got " <> show actualStorage
+    Eff.fail $ "Expected storage presence to be " <> show expected.storage <> " but got " <> show actualStorage
   unless (actualMetadata == expected.metadata) do
-    Except.throw $ "Expected metadata presence to be " <> show expected.metadata <> " but got " <> show actualMetadata
+    Eff.fail $ "Expected metadata presence to be " <> show expected.metadata <> " but got " <> show actualMetadata
   unless (actualManifest == expected.manifest) do
-    Except.throw $ "Expected manifest presence to be " <> show expected.manifest <> " but got " <> show actualManifest
+    Eff.fail $ "Expected manifest presence to be " <> show expected.manifest <> " but got " <> show actualManifest
 
-runPipelineAssertion :: PipelineEnv -> Run Assert.Run.TEST_EFFECTS Unit -> Aff Unit
-runPipelineAssertion env action = do
-  logs <- liftEffect (Ref.new [])
-  result <- Assert.Run.runTestEffects
-    { workdir: env.workdir
-    , failurePlan: env.failurePlan
-    , logs
-    , index: env.index
-    , metadata: env.metadata
-    , pursuitExcludes: Set.empty
-    , username: "jon"
-    , storage: env.storageDir
-    , github: env.githubDir
-    }
-    action
-  case result of
-    Left exn -> do
-      recorded <- liftEffect (Ref.read logs)
-      Console.error $ String.joinWith "\n" (map (\(Tuple _ msg) -> msg) recorded)
-      Assert.fail $ "Got an Aff exception! " <> Aff.message exn
-    Right _ -> pure unit
-
-resetPublicationState :: forall m. MonadAff m => MonadEffect m => PipelineEnv -> m Unit
+resetPublicationState :: PipelineEnv -> Aff Unit
 resetPublicationState env = do
-  liftAff $ FS.Extra.remove $ Path.concat [ env.storageDir, "effect-4.0.0.tar.gz" ]
+  FS.Extra.remove $ Path.concat [ env.storageDir, "effect-4.0.0.tar.gz" ]
   liftEffect do
     Ref.write [] env.failurePlan
     Ref.write env.initialMetadata env.metadata
@@ -144,86 +130,42 @@ spec = do
     copySourceFiles
 
   Spec.describe "API pipelines run correctly" $ Spec.around withCleanEnv do
-    Spec.it "Publish a package successfully" \{ workdir, failurePlan, index, metadata, storageDir, githubDir } -> do
-      logs <- liftEffect (Ref.new [])
-
-      let
-        testEnv =
-          { workdir
-          , failurePlan
-          , logs
-          , index
-          , metadata
-          , pursuitExcludes: Set.empty
-          , username: "jon"
-          , storage: storageDir
-          , github: githubDir
-          }
-
-      result <- Assert.Run.runTestEffects testEnv $ Except.runExcept do
+    Spec.it "Publish a package successfully" \env -> do
+      Test.Eff.runPublishMock env do
         -- We'll publish effect@4.0.0 from the fixtures/github-packages
         -- directory, which has a bower.json manifest.
-        let
-          name = Utils.unsafePackageName "effect"
-          version = Utils.unsafeVersion "4.0.0"
-          ref = "v4.0.0"
-          publishArgs =
-            { compiler: Just $ Utils.unsafeVersion "0.15.10"
-            , location: Just $ GitHub { owner: "purescript", repo: "purescript-effect", subdir: Nothing }
-            , name
-            , ref
-            , version: version
-            , resolutions: Nothing
-            }
-
-        -- First, we publish the package.
-        void $ API.publish publishArgs
+        let { name, version } = effectPublishArgs
+        void $ API.publish env.dhallTypes effectPublishArgs
 
         -- Then, we can check that it did make it to "Pursuit" as expected
-        Pursuit.getPublishedVersions name >>= case _ of
-          Right versions | isJust (Map.lookup version versions) -> pure unit
-          Right _ -> Except.throw $ "Expected " <> formatPackageVersion name version <> " to be published to Pursuit."
-          Left err -> Except.throw $ "Failed to get published versions: " <> err
+        versions <- Pursuit.getPublishedVersions name
+        unless (Map.member version versions) do
+          Eff.fail $ "Expected " <> formatPackageVersion name version <> " to be published to Pursuit."
 
-        -- As well as to the storage backend
-        Storage.query name >>= \versions ->
-          unless (Set.member version versions) do
-            Except.throw $ "Expected " <> formatPackageVersion name version <> " to be published to registry storage."
+        assertPublicationState name version { storage: true, metadata: true, manifest: true }
 
         -- We should verify the resulting metadata file is correct
         Metadata effectMetadata <- Registry.readMetadata name >>= case _ of
-          Nothing -> Except.throw $ "Expected " <> PackageName.print name <> " to be in metadata."
+          Nothing -> Eff.fail $ "Expected " <> PackageName.print name <> " to be in metadata."
           Just m -> pure m
 
         case Map.lookup version effectMetadata.published of
-          Nothing -> Except.throw $ "Expected " <> formatPackageVersion name version <> " to be in metadata."
+          Nothing -> Eff.fail $ "Expected " <> formatPackageVersion name version <> " to be in metadata."
           Just published -> do
             let many' = NonEmptyArray.toArray published.compilers
             -- Only 0.15.10 is expected because prelude only has 0.15.10 in metadata,
             -- so the solver cannot find a solution for 0.15.11
             let expected = map Utils.unsafeVersion [ "0.15.10" ]
             unless (many' == expected) do
-              Except.throw $ "Expected " <> formatPackageVersion name version <> " to have a compiler matrix of " <> Utils.unsafeStringify (map Version.print expected) <> " but got " <> Utils.unsafeStringify (map Version.print many')
+              Eff.fail $ "Expected " <> formatPackageVersion name version <> " to have a compiler matrix of " <> Utils.unsafeStringify (map Version.print expected) <> " but got " <> Utils.unsafeStringify (map Version.print many')
 
         -- Finally, publishing the same package again is an idempotent success.
-        Except.runExcept (API.publish publishArgs) >>= case _ of
-          Right { disposition: V1.AlreadyPublished, matrix: Nothing } -> pure unit
-          Right _ -> Except.throw $ "Expected publishing " <> formatPackageVersion name version <> " twice to report an already-published disposition without matrix follow-up."
-          Left err -> Except.throw $ "Expected an idempotent publish but got error: " <> err
-
-      case result of
-        Left exn -> do
-          recorded <- liftEffect (Ref.read logs)
-          Console.error $ String.joinWith "\n" (map (\(Tuple _ msg) -> msg) recorded)
-          Assert.fail $ "Got an Aff exception! " <> Aff.message exn
-        Right (Left err) -> do
-          recorded <- liftEffect (Ref.read logs)
-          Console.error $ String.joinWith "\n" (map (\(Tuple _ msg) -> msg) recorded)
-          Assert.fail $ "Expected to publish effect@4.0.0 but got error: " <> err
-        Right (Right _) -> pure unit
+        API.publish env.dhallTypes effectPublishArgs >>= case _ of
+          { disposition: V1.AlreadyPublished, matrix: Nothing } -> pure unit
+          _ -> Eff.fail $ "Expected publishing " <> formatPackageVersion name version <> " twice to report an already-published disposition without matrix follow-up."
 
     Spec.it "Rejects fetched manifest identity mismatches before durable writes" \env -> do
-      runPipelineAssertion env do
+      Test.Eff.runPublishMock env do
         let
           manifest name version ref owner = Array.fold
             [ "{\"name\":\"" <> name
@@ -241,11 +183,8 @@ spec = do
           manifestPath = Path.concat [ env.githubDir, "effect-4.0.0", "purs.json" ]
 
         for_ cases \testCase -> do
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 manifestPath testCase.contents
-          Except.runExcept (API.publish effectPublishArgs) >>= case _ of
-            Left error | String.contains (Pattern testCase.expected) error -> pure unit
-            Left error -> Except.throw $ "Expected a " <> testCase.expected <> " mismatch but got: " <> error
-            Right _ -> Except.throw $ "Expected a " <> testCase.expected <> " mismatch to fail."
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 manifestPath testCase.contents
+          expectPublishFailure env.dhallTypes testCase.expected
           assertPublicationState effectName effectVersion { storage: false, metadata: false, manifest: false }
 
     Spec.describe "Publication retry reconciliation" do
@@ -255,137 +194,77 @@ spec = do
       -- complete. These cases cover each partial durable state plus an upload
       -- whose write succeeds but whose response is ambiguous.
       Spec.it "Reconciles every partial durable publication state" \env -> do
-        runPipelineAssertion env do
-          Run.liftEffect $ Ref.write
-            [ Assert.Run.FailStorageUploadAfterWrite
-            , Assert.Run.FailMetadataWrite
-            , Assert.Run.FailManifestWrite
+        Test.Eff.runPublishMock env do
+          Eff.liftEffect $ Ref.write
+            [ Test.Eff.FailStorageUploadAfterWrite
+            , Test.Eff.FailMetadataWrite
+            , Test.Eff.FailManifestWrite
             ]
             env.failurePlan
 
           -- The upload becomes durable before reporting failure. Publication
           -- verifies it and continues until the planned metadata failure.
-          Except.runExcept (API.publish effectPublishArgs) >>= case _ of
-            Left error | String.contains (Pattern "Injected metadata write failure") error -> pure unit
-            Left error -> Except.throw $ "Expected an injected metadata failure but got: " <> error
-            Right _ -> Except.throw "Expected metadata writing to fail."
-
+          expectPublishFailure env.dhallTypes "Injected metadata write failure"
           assertPublicationState effectName effectVersion { storage: true, metadata: false, manifest: false }
 
           -- The first retry reuses storage and repairs metadata, then encounters
           -- the planned manifest failure at the next durable boundary.
-          Except.runExcept (API.publish effectPublishArgs) >>= case _ of
-            Left error | String.contains (Pattern "Injected manifest write failure") error -> pure unit
-            Left error -> Except.throw $ "Expected an injected manifest failure but got: " <> error
-            Right _ -> Except.throw "Expected manifest writing to fail."
-
+          expectPublishFailure env.dhallTypes "Injected manifest write failure"
           assertPublicationState effectName effectVersion { storage: true, metadata: true, manifest: false }
 
           let storedTarballPath = Path.concat [ env.storageDir, "effect-4.0.0.tar.gz" ]
-          storedTarball <- Run.liftAff $ FS.Aff.readFile storedTarballPath
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 storedTarballPath "corrupted tarball"
-          Except.runExcept (API.publish effectPublishArgs) >>= case _ of
-            Left error | String.contains (Pattern "Integrity check failed") error -> pure unit
-            Left error -> Except.throw $ "Expected an existing tarball integrity failure but got: " <> error
-            Right _ -> Except.throw "Expected retrying with a corrupted stored tarball to fail."
+          storedTarball <- Iris.fromAff $ FS.Aff.readFile storedTarballPath
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 storedTarballPath "corrupted tarball"
+          expectPublishFailure env.dhallTypes "Integrity check failed"
           assertPublicationState effectName effectVersion { storage: true, metadata: true, manifest: false }
-          Run.liftAff $ FS.Aff.writeFile storedTarballPath storedTarball
+          Iris.fromAff $ FS.Aff.writeFile storedTarballPath storedTarball
 
           let sourceDir = Path.concat [ env.githubDir, "effect-4.0.0" ]
           let bowerPath = Path.concat [ sourceDir, "bower.json" ]
           let licensePath = Path.concat [ sourceDir, "LICENSE" ]
-          originalBower <- Run.liftAff $ FS.Aff.readTextFile UTF8 bowerPath
-          originalLicense <- Run.liftAff $ FS.Aff.readTextFile UTF8 licensePath
-          mitLicense <- Run.liftAff $ FS.Aff.readTextFile UTF8 (Path.concat [ env.githubDir, "slug-3.0.0", "LICENSE" ])
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 bowerPath $ String.replace (Pattern "BSD-3-Clause") (Replacement "MIT") originalBower
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 licensePath mitLicense
-          Except.runExcept (API.publish effectPublishArgs) >>= case _ of
-            Left error | String.contains (Pattern "source manifest differs from the manifest in the existing tarball") error -> pure unit
-            Left error -> Except.throw $ "Expected a changed source manifest failure but got: " <> error
-            Right _ -> Except.throw "Expected retrying from a changed source manifest to fail."
+          originalBower <- Iris.fromAff $ FS.Aff.readTextFile UTF8 bowerPath
+          originalLicense <- Iris.fromAff $ FS.Aff.readTextFile UTF8 licensePath
+          mitLicense <- Iris.fromAff $ FS.Aff.readTextFile UTF8 (Path.concat [ env.githubDir, "slug-3.0.0", "LICENSE" ])
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 bowerPath $ String.replace (Pattern "BSD-3-Clause") (Replacement "MIT") originalBower
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 licensePath mitLicense
+          expectPublishFailure env.dhallTypes "source manifest differs from the manifest in the existing tarball"
           assertPublicationState effectName effectVersion { storage: true, metadata: true, manifest: false }
 
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 bowerPath originalBower
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 licensePath originalLicense
-          API.publish effectPublishArgs >>= case _ of
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 bowerPath originalBower
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 licensePath originalLicense
+          API.publish env.dhallTypes effectPublishArgs >>= case _ of
             { matrix: Just _ } -> pure unit
-            _ -> Except.throw "Expected retrying the incomplete publication to report a newly completed publication."
+            _ -> Eff.fail "Expected retrying the incomplete publication to report a newly completed publication."
           assertPublicationState effectName effectVersion { storage: true, metadata: true, manifest: true }
-          resetPublicationState env
+          Iris.fromAff $ resetPublicationState env
 
           -- Pre-existing, unverifiable storage must never be overwritten.
-          Run.liftAff $ FS.Aff.writeTextFile UTF8 storedTarballPath "conflicting tarball"
-          Except.runExcept (API.publish effectPublishArgs) >>= case _ of
-            Left error | String.contains (Pattern "existing tarball in storage could not be verified") error -> pure unit
-            Left error -> Except.throw $ "Expected an existing tarball verification failure but got: " <> error
-            Right _ -> Except.throw "Expected publishing with a conflicting tarball to fail."
-
+          Iris.fromAff $ FS.Aff.writeTextFile UTF8 storedTarballPath "conflicting tarball"
+          expectPublishFailure env.dhallTypes "existing tarball in storage could not be verified"
           assertPublicationState effectName effectVersion { storage: true, metadata: false, manifest: false }
   where
   withCleanEnv :: (PipelineEnv -> Aff Unit) -> Aff Unit
-  withCleanEnv action = do
-    cwd <- liftEffect Process.cwd
-    workdir <- liftAff Tmp.mkTmpDir
-    Aff.bracket (enterCleanEnv workdir) (exitCleanEnv cwd) action
-    where
-    -- Exits the clean environment for the test
-    exitCleanEnv :: FilePath -> PipelineEnv -> Aff Unit
-    exitCleanEnv cwd { workdir } = do
-      liftEffect $ Process.chdir cwd
-      FS.Extra.remove workdir
+  withCleanEnv action = Aff.bracket Tmp.mkTmpDir FS.Extra.remove \workdir -> do
+    dhallTypes <- liftEffect $ Path.resolve [] "types"
+    let
+      copyFixture path = FS.Extra.copy { from: Path.concat [ "app", "fixtures", path ], to: Path.concat [ workdir, path ], preserveTimestamps: true }
+      storageDir = Path.concat [ workdir, "registry-storage" ]
+      githubDir = Path.concat [ workdir, "github-packages" ]
+      metadataDir = Path.concat [ workdir, "registry", "metadata" ]
+      indexDir = Path.concat [ workdir, "registry-index" ]
+    traverse_ copyFixture [ "registry-index", "registry", "registry-storage", "github-packages" ]
 
-    -- Sets up a clean environment for each test, beginning with only what's in
-    -- the fixtures directory.
-    enterCleanEnv :: FilePath -> Aff PipelineEnv
-    enterCleanEnv workdir = do
-      Env.loadEnvFile ".env.example"
+    -- Integration fixtures already include effect. Publish it from scratch here.
+    FS.Extra.remove $ Path.concat [ storageDir, "effect-4.0.0.tar.gz" ]
+    FS.Extra.remove $ Path.concat [ metadataDir, "effect.json" ]
+    FS.Extra.remove $ Path.concat [ indexDir, "ef" ]
 
-      -- FIXME: The publish pipeline probably shouldn't require this. But...the
-      -- publish pipeline requires that there be a 'types' directory containing
-      -- dhall types for the registry in the current working directory.
-      FS.Extra.copy { from: "types", to: Path.concat [ workdir, "types" ], preserveTimestamps: true }
-
-      testFixtures <- liftAff Tmp.mkTmpDir
-      let copyFixture path = FS.Extra.copy { from: Path.concat [ "app", "fixtures", path ], to: Path.concat [ testFixtures, path ], preserveTimestamps: true }
-
-      -- Set up a clean fixtures environment.
-      liftAff do
-        copyFixture "registry-index"
-        copyFixture "registry"
-        copyFixture "registry-storage"
-        copyFixture "github-packages"
-        -- We remove effect fixtures since the unit test publishes effect from
-        -- scratch and will fail if it's already registered. We have these in
-        -- fixtures for the separate integration tests.
-        FS.Extra.remove $ Path.concat [ testFixtures, "registry-storage", "effect-4.0.0.tar.gz" ]
-        FS.Extra.remove $ Path.concat [ testFixtures, "registry", "metadata", "effect.json" ]
-        FS.Extra.remove $ Path.concat [ testFixtures, "registry-index", "ef" ]
-
-      let
-        readFixtures = do
-          initialMetadata <- Registry.readAllMetadataFromDisk $ Path.concat [ testFixtures, "registry", "metadata" ]
-          metadata <- liftEffect $ Ref.new initialMetadata
-          initialIndex <- Registry.readManifestIndexFromDisk $ Path.concat [ testFixtures, "registry-index" ]
-          index <- liftEffect $ Ref.new initialIndex
-          pure { initialMetadata, metadata, initialIndex, index }
-
-      fixtures <- readFixtures
-        # Log.interpret (\(Log.Log _ _ next) -> pure next)
-        # Except.catch (\err -> Run.liftAff (Aff.throwError (Aff.error err)))
-        # Run.runBaseAff'
-
-      failurePlan <- liftEffect $ Ref.new []
-      liftEffect $ Process.chdir workdir
-      pure
-        { workdir
-        , failurePlan
-        , metadata: fixtures.metadata
-        , initialMetadata: fixtures.initialMetadata
-        , index: fixtures.index
-        , initialIndex: fixtures.initialIndex
-        , storageDir: Path.concat [ testFixtures, "registry-storage" ]
-        , githubDir: Path.concat [ testFixtures, "github-packages" ]
-        }
+    initialMetadata <- Test.Eff.runBaseEffects $ Registry.readAllMetadataFromDisk metadataDir
+    initialIndex <- Test.Eff.runBaseEffects $ Registry.readManifestIndexFromDisk indexDir
+    metadata <- liftEffect $ Ref.new initialMetadata
+    index <- liftEffect $ Ref.new initialIndex
+    failurePlan <- liftEffect $ Ref.new []
+    action { workdir, dhallTypes, failurePlan, metadata, initialMetadata, index, initialIndex, storageDir, githubDir }
 
 checkBuildPlanToResolutions :: Spec.Spec Unit
 checkBuildPlanToResolutions = do
@@ -416,7 +295,7 @@ checkBuildPlanToResolutions = do
 parseSourceManifestSpec :: Spec.Spec Unit
 parseSourceManifestSpec = do
   Spec.it "Rejects deprecated SPDX identifiers in purs.json" do
-    resourceEnv <- liftEffect Env.lookupResourceEnv
+    dhallTypes <- liftEffect $ Path.resolve [] "types"
     Aff.bracket Tmp.mkTmpDir FS.Extra.remove \packageDir -> do
       let
         manifestPath = Path.concat [ packageDir, "purs.json" ]
@@ -431,12 +310,7 @@ parseSourceManifestSpec = do
       FS.Aff.writeTextFile UTF8 manifestPath
         """{"name":"registry-lib","version":"0.0.1","license":"AGPL-3.0","location":{"githubOwner":"purescript","githubRepo":"registry-dev"},"ref":"v0.0.1","dependencies":{"prelude":">=6.0.0 <7.0.0"}}"""
 
-      result <-
-        API.parseSourceManifest args
-          # Env.runResourceEnv resourceEnv
-          # Log.interpret (\(Log.Log _ _ next) -> pure next)
-          # Except.runExcept
-          # Run.runBaseAff'
+      result <- Test.Eff.runBaseEffects $ Eff.attempt $ API.parseSourceManifest dhallTypes args
 
       case result of
         Left err ->
@@ -485,7 +359,7 @@ removeIgnoredTarballFiles = Spec.before runBefore do
     pure { tmp, writeDirectories, writeFiles }
 
 copySourceFiles :: Spec.Spec Unit
-copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Spec.before runBefore do
+copySourceFiles = Spec.before runBefore do
   let
     goodDirectories = [ "src" ]
     goodFiles = [ "purs.json", "README.md", "LICENSE", Path.concat [ "src", "Main.purs" ], Path.concat [ "src", "Main.js" ] ]
@@ -494,7 +368,7 @@ copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Sp
     writeDirectories (goodDirectories <> Constants.ignoredDirectories <> [ "test" ])
     writeFiles (goodFiles <> Constants.ignoredFiles <> [ Path.concat [ "test", "Main.purs" ] ])
 
-    API.copyPackageSourceFiles { includeFiles: Nothing, excludeFiles: Nothing, source, destination }
+    Test.Eff.runBaseEffects $ API.copyPackageSourceFiles { includeFiles: Nothing, excludeFiles: Nothing, source, destination }
 
     paths <- FastGlob.match destination [ "**/*" ]
 
@@ -503,10 +377,10 @@ copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Sp
       ignoredPaths = Constants.ignoredDirectories <> Constants.ignoredFiles
 
     for_ acceptedPaths \path -> do
-      paths.succeeded `Assert.Run.shouldContain` path
+      paths.succeeded `Assert.shouldContain` path
 
     for_ ignoredPaths \path -> do
-      paths.succeeded `Assert.Run.shouldNotContain` path
+      paths.succeeded `Assert.shouldNotContain` path
 
   Spec.it "Copies user-specified files" \{ source, destination, writeDirectories, writeFiles } -> do
     let
@@ -517,14 +391,14 @@ copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Sp
     writeDirectories (goodDirectories <> testDir)
     writeFiles (goodFiles <> testFiles)
 
-    API.copyPackageSourceFiles { includeFiles, excludeFiles: Nothing, source, destination }
+    Test.Eff.runBaseEffects $ API.copyPackageSourceFiles { includeFiles, excludeFiles: Nothing, source, destination }
 
     paths <- FastGlob.match destination [ "**/*" ]
 
     let acceptedPaths = goodDirectories <> goodFiles <> testDir <> testFiles
 
     for_ acceptedPaths \path -> do
-      paths.succeeded `Assert.Run.shouldContain` path
+      paths.succeeded `Assert.shouldContain` path
 
   Spec.it "Does not copy user-specified excluded files" \{ source, destination, writeDirectories, writeFiles } -> do
     let
@@ -538,14 +412,14 @@ copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Sp
     writeDirectories (goodDirectories <> testDir)
     writeFiles (goodFiles <> testFiles)
 
-    API.copyPackageSourceFiles { includeFiles, excludeFiles, source, destination }
+    Test.Eff.runBaseEffects $ API.copyPackageSourceFiles { includeFiles, excludeFiles, source, destination }
 
     paths <- FastGlob.match destination [ "**/*" ]
 
     let acceptedPaths = goodDirectories <> goodFiles <> testDir <> [ testMain ]
 
     for_ acceptedPaths \path -> do
-      paths.succeeded `Assert.Run.shouldContain` path
+      paths.succeeded `Assert.shouldContain` path
 
   Spec.it "Won't exclude always included files" \{ source, destination, writeDirectories, writeFiles } -> do
     let
@@ -555,17 +429,16 @@ copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Sp
     writeDirectories (goodDirectories)
     writeFiles (goodFiles)
 
-    API.copyPackageSourceFiles { includeFiles, excludeFiles, source, destination }
+    Test.Eff.runBaseEffects $ API.copyPackageSourceFiles { includeFiles, excludeFiles, source, destination }
 
     paths <- FastGlob.match destination [ "**/*" ]
 
     let acceptedPaths = goodDirectories <> goodFiles
 
     for_ acceptedPaths \path -> do
-      paths.succeeded `Assert.Run.shouldContain` path
+      paths.succeeded `Assert.shouldContain` path
 
   where
-  runBefore :: forall r. Run (EFFECT + r) _
   runBefore = do
     tmp <- Tmp.mkTmpDir
     destTmp <- Tmp.mkTmpDir
@@ -578,7 +451,7 @@ copySourceFiles = Spec.hoistSpec identity (\_ -> Assert.Run.runBaseEffects) $ Sp
       writeDirectories = traverse_ (FS.Extra.ensureDirectory <<< inTmp)
 
       writeFiles :: Array FilePath -> _
-      writeFiles = Run.liftAff <<< traverse_ (\path -> FS.Aff.writeTextFile UTF8 (inTmp path) "module Module where")
+      writeFiles = traverse_ (\path -> FS.Aff.writeTextFile UTF8 (inTmp path) "module Module where")
 
     pure { source: tmp, destination: destTmp, writeDirectories, writeFiles }
 
@@ -593,13 +466,13 @@ licenseValidation = do
     Spec.it "Passes when manifest license covers all detected licenses" do
       -- The halogen-hooks fixture has MIT in LICENSE and Apache-2.0 in package.json
       let manifestLicense = unsafeLicense "MIT AND Apache-2.0"
-      result <- Assert.Run.runBaseEffects $ validateLicense fixtures manifestLicense
+      result <- Test.Eff.runBaseEffects $ validateLicense fixtures manifestLicense
       Assert.shouldEqual Nothing result
 
     Spec.it "Fails when manifest license does not cover a detected license" do
       -- Manifest says MIT only, but Apache-2.0 is also in package.json
       let manifestLicense = unsafeLicense "MIT"
-      result <- Assert.Run.runBaseEffects $ validateLicense fixtures manifestLicense
+      result <- Test.Eff.runBaseEffects $ validateLicense fixtures manifestLicense
       case result of
         Just (LicenseMismatch { detected }) ->
           -- Should detect that Apache-2.0 is not covered
@@ -610,7 +483,7 @@ licenseValidation = do
     Spec.it "Fails when manifest has completely different license" do
       -- Manifest says BSD-3-Clause, but fixture has MIT and Apache-2.0
       let manifestLicense = unsafeLicense "BSD-3-Clause"
-      result <- Assert.Run.runBaseEffects $ validateLicense fixtures manifestLicense
+      result <- Test.Eff.runBaseEffects $ validateLicense fixtures manifestLicense
       case result of
         Just (LicenseMismatch { manifest: ml, detected }) -> do
           Assert.shouldEqual "BSD-3-Clause" (License.print ml)
@@ -623,12 +496,12 @@ licenseValidation = do
     Spec.it "Passes when manifest uses OR conjunction" do
       -- OR conjunction is also valid - means either license applies
       let manifestLicense = unsafeLicense "MIT OR Apache-2.0"
-      result <- Assert.Run.runBaseEffects $ validateLicense fixtures manifestLicense
+      result <- Test.Eff.runBaseEffects $ validateLicense fixtures manifestLicense
       Assert.shouldEqual Nothing result
 
     Spec.it "Canonicalizes deterministic deprecated detected licenses during validation" do
       let manifestLicense = unsafeLicense "MIT"
-      result <- Assert.Run.runBaseEffects $ validateLicense deprecatedFixture manifestLicense
+      result <- Test.Eff.runBaseEffects $ validateLicense deprecatedFixture manifestLicense
       case result of
         Just (LicenseMismatch { detected }) ->
           Assert.shouldContain (map License.print detected) "AGPL-3.0-only"
@@ -637,7 +510,7 @@ licenseValidation = do
 
     Spec.it "Preserves ambiguous deprecated detected licenses during validation" do
       let manifestLicense = unsafeLicense "MIT"
-      result <- Assert.Run.runBaseEffects $ validateLicense ambiguousFixture manifestLicense
+      result <- Test.Eff.runBaseEffects $ validateLicense ambiguousFixture manifestLicense
       case result of
         Just (LicenseMismatch { detected }) ->
           Assert.shouldContain (map License.print detected) "GFDL-1.3"

@@ -17,27 +17,28 @@ import Data.String as String
 import Effect.Aff as Aff
 import Effect.Class.Console (log)
 import Effect.Class.Console as Console
+import Iris.Effect (class Has, type (&))
+import Iris.Effect.Assembly as Assembly
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import Node.FS.Aff as FS.Aff
 import Node.FS.Stats as Stats
 import Node.Path as Path
 import Node.Process as Process
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Env as Env
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
+import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Effect.Storage as Storage
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Internal.Format as Internal.Format
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Sha256 as Sha256
 import Registry.Version as Version
-import Run (AFF, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 
 parser :: ArgParser Boolean
 parser = Arg.flag [ "--local" ] "Verify against local cache in scratch/ instead of S3" # Arg.boolean # Arg.default false
@@ -56,7 +57,7 @@ main = launchAff_ do
   -- Caching
   let cache = Path.concat [ scratchDir, ".cache" ]
   FS.Extra.ensureDirectory cache
-  registryCacheRef <- Cache.newCacheRef
+  registryCacheRef <- Registry.newCacheRef
 
   -- Registry
   debouncer <- Registry.newDebouncer
@@ -80,71 +81,52 @@ main = launchAff_ do
   let logPath = Path.concat [ logDir, logFile ]
   log $ "Logs available at " <> logPath
 
-  if localMode then do
-    let
-      interpret =
-        Except.catch (\error -> Run.liftEffect (Console.log error *> Process.exit' 1))
-          >>> Registry.interpretRead (Registry.handleRead registryEnv)
-          >>> Log.interpret (\log -> Log.handleTerminal Normal log *> Log.handleFs Verbose logPath log)
-          >>> Run.runBaseAff'
+  let
+    services = Assembly.closed Assembly.do
+      Assembly.provide (Log.terminal Normal <> Log.file logPath)
+      Assembly.service (Registry.liveRead registryEnv)
 
-    interpret do
-      allMetadata <- Registry.readAllMetadata
-      allManifests <- Registry.readAllManifests
+  result <-
+    if localMode then
+      Iris.toAff $ Assembly.run services $ verifyPackages " (local mode)" (verifyPackageLocal cache)
+    else do
+      { s3ApiUrl, s3BucketUrl } <- Env.lookupResourceEnv
+      s3 <- lift2 { key: _, secret: _ } (Env.lookupRequired Env.spacesKey) (Env.lookupRequired Env.spacesSecret)
       let
-        packages = Array.fromFoldable
-          $ Map.keys allMetadata
-          <> Map.keys (ManifestIndex.toMap allManifests)
-      Log.info $ "Verifying " <> show (Array.length packages) <> " packages (local mode)"
+        remoteServices = Assembly.closed Assembly.do
+          services
+          Assembly.service (Storage.live { s3, cache, s3ApiUrl, s3BucketUrl })
+      Iris.toAff $ Assembly.run remoteServices $ verifyPackages "" \metadata manifests name -> do
+        published <- Storage.query name
+        verifyPackage metadata manifests published name
 
-      results <- for packages \name -> do
-        result <- Except.runExcept do
-          verifyPackageLocal cache allMetadata allManifests name
-        result <$ case result of
-          Left err -> do
-            Log.error $ "Failed to verify " <> PackageName.print name <> ": " <> err
-          Right _ ->
-            Log.info $ "Verified " <> PackageName.print name
+  case result of
+    Left err -> Console.log err *> liftEffect (Process.exit' 1)
+    Right success -> unless success $ liftEffect (Process.exit' 1)
 
-      Log.info "Finished."
-      when (any isLeft results) do
-        liftEffect $ Process.exit' 1
+verifyPackages
+  :: forall s
+   . Has (RegistryRead & Log) s
+  => String
+  -> (Map PackageName Metadata -> ManifestIndex -> PackageName -> Eff s String Unit)
+  -> Eff s String Boolean
+verifyPackages modeLabel verify = do
+  allMetadata <- Registry.readAllMetadata
+  allManifests <- Registry.readAllManifests
+  let
+    packages = Array.fromFoldable
+      $ Map.keys allMetadata
+      <> Map.keys (ManifestIndex.toMap allManifests)
+  Log.info $ "Verifying " <> show (Array.length packages) <> " packages" <> modeLabel
 
-  else do
-    resourceEnv <- Env.lookupResourceEnv
-    s3 <- lift2 { key: _, secret: _ } (Env.lookupRequired Env.spacesKey) (Env.lookupRequired Env.spacesSecret)
+  results <- for packages \name -> do
+    result <- Eff.attempt $ verify allMetadata allManifests name
+    result <$ case result of
+      Left err -> Log.error $ "Failed to verify " <> PackageName.print name <> ": " <> err
+      Right _ -> Log.info $ "Verified " <> PackageName.print name
 
-    let
-      interpret =
-        Except.catch (\error -> Run.liftEffect (Console.log error *> Process.exit' 1))
-          >>> Registry.interpretRead (Registry.handleRead registryEnv)
-          >>> Storage.interpret (Storage.handleS3 { s3, cache })
-          >>> Env.runResourceEnv resourceEnv
-          >>> Log.interpret (\log -> Log.handleTerminal Normal log *> Log.handleFs Verbose logPath log)
-          >>> Run.runBaseAff'
-
-    interpret do
-      allMetadata <- Registry.readAllMetadata
-      allManifests <- Registry.readAllManifests
-      let
-        packages = Array.fromFoldable
-          $ Map.keys allMetadata
-          <> Map.keys (ManifestIndex.toMap allManifests)
-      Log.info $ "Verifying " <> show (Array.length packages) <> " packages"
-
-      results <- for packages \name -> do
-        result <- Except.runExcept do
-          published <- Storage.query name
-          verifyPackage allMetadata allManifests (Set.fromFoldable published) name
-        result <$ case result of
-          Left err -> do
-            Log.error $ "Failed to verify " <> PackageName.print name <> ": " <> err
-          Right _ ->
-            Log.info $ "Verified " <> PackageName.print name
-
-      Log.info "Finished."
-      when (any isLeft results) do
-        liftEffect $ Process.exit' 1
+  Log.info "Finished."
+  pure $ not $ any isLeft results
 
 intercalateMap :: forall f a d. Monoid d => Foldable f => d -> (a -> d) -> f a -> d
 intercalateMap s f = intercalate s <<< map f <<< Array.fromFoldable
@@ -176,37 +158,37 @@ printDblDiff f names { left, right } = intercalate ", " $ join
 -- | If there is a discrepancy, we will take the metadata to be the source of
 -- | truth, as the registry-index is just a cache of manifests that exist in
 -- | the tarballs.
-verifyPackage :: forall r. Map PackageName Metadata -> ManifestIndex -> Set Version -> PackageName -> Run (EXCEPT String + LOG + r) Unit
+verifyPackage :: forall s. Has Log s => Map PackageName Metadata -> ManifestIndex -> Set Version -> PackageName -> Eff s String Unit
 verifyPackage allMetadata allManifests publishedS3 name = do
   let formatted = PackageName.print name
   Log.info $ "Checking versions for " <> formatted
   metadataVersions <- case Map.lookup name allMetadata of
-    Nothing -> Except.throw $ "Missing metadata for " <> formatted
+    Nothing -> Eff.fail $ "Missing metadata for " <> formatted
     Just (Metadata { published }) -> pure $ Map.keys published
   manifestVersions <- case Map.lookup name $ ManifestIndex.toMap allManifests of
     Nothing ->
       if Set.isEmpty metadataVersions then pure Set.empty
-      else Except.throw $ "Missing manifests for " <> formatted
+      else Eff.fail $ "Missing manifests for " <> formatted
     Just manifests -> pure $ Map.keys manifests
 
   for_ (dblDiff metadataVersions manifestVersions) \diff -> do
-    Except.throw $ printDblDiff Version.print { left: "metadata", right: "manifests" } diff
+    Eff.fail $ printDblDiff Version.print { left: "metadata", right: "manifests" } diff
   let versions = Set.intersection metadataVersions manifestVersions
   for_ (dblDiff publishedS3 versions) \diff -> do
-    Except.throw $ printDblDiff Version.print { left: "S3", right: "manifests/metadata" } diff
+    Eff.fail $ printDblDiff Version.print { left: "S3", right: "manifests/metadata" } diff
   pure unit
 
 -- | Verify a package using local cache instead of S3. Checks that:
 -- | 1. The list of package versions in metadata matches the manifest index
 -- | 2. Each cached tarball exists and has the correct size (bytes)
 -- | 3. Each cached tarball has the correct hash
-verifyPackageLocal :: forall r. FilePath -> Map PackageName Metadata -> ManifestIndex -> PackageName -> Run (EXCEPT String + LOG + AFF + r) Unit
+verifyPackageLocal :: forall s. Has Log s => FilePath -> Map PackageName Metadata -> ManifestIndex -> PackageName -> Eff s String Unit
 verifyPackageLocal cacheDir allMetadata allManifests name = do
   let formatted = PackageName.print name
   Log.info $ "Checking versions for " <> formatted <> " (local mode)"
 
   Metadata { published } <- case Map.lookup name allMetadata of
-    Nothing -> Except.throw $ "Missing metadata for " <> formatted
+    Nothing -> Eff.fail $ "Missing metadata for " <> formatted
     Just m -> pure m
 
   let metadataVersions = Map.keys published
@@ -214,18 +196,18 @@ verifyPackageLocal cacheDir allMetadata allManifests name = do
   manifestVersions <- case Map.lookup name $ ManifestIndex.toMap allManifests of
     Nothing ->
       if Set.isEmpty metadataVersions then pure Set.empty
-      else Except.throw $ "Missing manifests for " <> formatted
+      else Eff.fail $ "Missing manifests for " <> formatted
     Just manifests -> pure $ Map.keys manifests
 
   for_ (dblDiff metadataVersions manifestVersions) \diff -> do
-    Except.throw $ printDblDiff Version.print { left: "metadata", right: "manifests" } diff
+    Eff.fail $ printDblDiff Version.print { left: "metadata", right: "manifests" } diff
 
   -- Collect cached tarball versions
   let versions = Array.fromFoldable metadataVersions
-  cachedVersions <- Run.liftAff $ foldM (collectCached name) Set.empty versions
+  cachedVersions <- Iris.fromAff $ foldM (collectCached name) Set.empty versions
 
   for_ (dblDiff metadataVersions cachedVersions) \diff -> do
-    Except.throw $ printDblDiff Version.print { left: "metadata", right: "cache" } diff
+    Eff.fail $ printDblDiff Version.print { left: "metadata", right: "cache" } diff
 
   -- Verify integrity of each cached tarball
   for_ versions \version -> do
@@ -234,18 +216,18 @@ verifyPackageLocal cacheDir allMetadata allManifests name = do
       pkgVersion = formatPackageVersion name version
 
     case Map.lookup version published of
-      Nothing -> Except.throw $ "Version " <> Version.print version <> " not in metadata for " <> formatted
+      Nothing -> Eff.fail $ "Version " <> Version.print version <> " not in metadata for " <> formatted
       Just { bytes: expectedBytes, hash: expectedHash } -> do
         -- Check file size
-        stats <- Run.liftAff $ FS.Aff.stat tarballPath
+        stats <- Iris.fromAff $ FS.Aff.stat tarballPath
         let actualBytes = Stats.size stats
         unless (actualBytes == expectedBytes) do
-          Except.throw $ "Size mismatch for " <> pkgVersion <> ": expected " <> show expectedBytes <> " bytes, got " <> show actualBytes
+          Eff.fail $ "Size mismatch for " <> pkgVersion <> ": expected " <> show expectedBytes <> " bytes, got " <> show actualBytes
 
         -- Check hash
-        actualHash <- Run.liftAff $ Sha256.hashFile tarballPath
+        actualHash <- Iris.fromAff $ Sha256.hashFile tarballPath
         unless (actualHash == expectedHash) do
-          Except.throw $ "Hash mismatch for " <> pkgVersion <> ": expected " <> Sha256.print expectedHash <> ", got " <> Sha256.print actualHash
+          Eff.fail $ "Hash mismatch for " <> pkgVersion <> ": expected " <> Sha256.print expectedHash <> ", got " <> Sha256.print actualHash
 
         Log.debug $ "Verified integrity: " <> pkgVersion
   where

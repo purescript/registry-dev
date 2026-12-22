@@ -116,9 +116,9 @@ Always use `Registry.App.Prelude` in `app/` and `app-e2e/` directories:
 import Registry.App.Prelude
 ```
 
-### Effects via Run
+### Effects via Iris
 
-Use the `run` library for extensible effects. Do NOT perform HTTP calls, console logs, or other effects directly in `Aff`. Check for existing effects in `app/src/App/Effect/` or consider adding one.
+Use `Eff s e a` and require only the services an operation uses, e.g. `Has (RegistryRead & Log) s`. Check `app/src/App/Effect/` before adding a service. Assemble live services at entry points and supply fixtures in tests. Keep `Aff` at library boundaries via `Registry.App.Iris.Aff`. Use `Eff.fail` for expected failures so exceptions remain distinguishable from them.
 
 ### Import Style
 

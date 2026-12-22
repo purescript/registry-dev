@@ -6,7 +6,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NEA
 import Registry.App.CLI.PursVersions (pursVersions)
 import Registry.Test.Assert as Assert
-import Registry.Test.Assert.Run as Test.Run
+import Registry.Test.Assert.Eff as Test.Eff
 import Registry.Test.Utils (filterAvailableCompilers)
 import Registry.Version as Version
 import Test.Spec as Spec
@@ -54,7 +54,7 @@ knownCompilers = map (unsafeFromRight <<< Version.parse)
 spec :: Spec.Spec Unit
 spec = do
   Spec.it "All expected versions are present in purs-version" do
-    versionsNonEmpty <- Test.Run.runBaseEffects pursVersions
+    versionsNonEmpty <- Test.Eff.runBaseEffects pursVersions
     let versions = NEA.toArray versionsNonEmpty
     -- Filter expected compilers to only those available on the current platform.
     -- On aarch64-darwin, compilers before 0.15.9 don't have native binaries.

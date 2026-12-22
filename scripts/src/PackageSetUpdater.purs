@@ -32,15 +32,13 @@ import JSON as JSON
 import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Env as Env
+import Registry.App.Effect.Log (Log)
+import Registry.App.Effect.Log as Log
 import Registry.App.Effect.PackageSets as PackageSets
+import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
-import Registry.App.Iris.Log (Log)
-import Registry.App.Iris.Log as Log
-import Registry.App.Iris.Registry (RegistryRead)
-import Registry.App.Iris.Registry as RegistryRead
 import Registry.Operation (PackageSetOperation(..))
 import Registry.Operation as Operation
 import Registry.PackageName as PackageName
@@ -73,7 +71,7 @@ main = launchAff_ do
   Env.loadEnvFile ".env"
   resourceEnv <- Env.lookupResourceEnv
 
-  registryCacheRef <- Cache.newCacheRef
+  registryCacheRef <- Registry.newCacheRef
 
   debouncer <- Registry.newDebouncer
 
@@ -100,7 +98,7 @@ runPackageSetUpdater verbosity env mode url = do
   let
     services = Assembly.closed Assembly.do
       Assembly.provide (Log.terminal verbosity)
-      Assembly.service (RegistryRead.live env)
+      Assembly.service (Registry.liveRead env)
   Iris.toAff $ Assembly.run services (update nowUTC mode url)
 
 update :: forall s. Has (RegistryRead & Log) s => Effect DateTime -> Mode -> URL -> Eff s String Unit
@@ -108,7 +106,7 @@ update clock mode registryApiUrl = do
   Log.info "Package Set Updater: checking for recent uploads..."
 
   -- Get the current package set
-  latestPackageSet <- RegistryRead.readLatestPackageSet >>= case _ of
+  latestPackageSet <- Registry.readLatestPackageSet >>= case _ of
     Nothing -> do
       Log.warn "No package set found, skipping package set updates"
       pure Nothing
@@ -132,7 +130,7 @@ update clock mode registryApiUrl = do
       Log.info $ "Found " <> show (Map.size newOrUpdated) <> " candidates to validate"
 
       -- Pre-validate candidates to filter out packages with missing dependencies
-      manifestIndex <- RegistryRead.readAllManifests
+      manifestIndex <- Registry.readAllManifests
       let candidates = PackageSets.validatePackageSetCandidates manifestIndex packageSet (map Just newOrUpdated)
 
       unless (Map.isEmpty candidates.rejected) do
@@ -182,7 +180,7 @@ update clock mode registryApiUrl = do
 -- | Find the latest version of each package uploaded within the time limit
 findRecentUploads :: forall s. Has RegistryRead s => Effect DateTime -> Hours -> Eff s String (Map PackageName Version)
 findRecentUploads clock limit = do
-  allMetadata <- RegistryRead.readAllMetadata
+  allMetadata <- Registry.readAllMetadata
   now <- Eff.liftEffect clock
 
   let

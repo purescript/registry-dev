@@ -215,13 +215,11 @@ If you need to store test data in the repository, use the `fixtures` directory. 
 
 ### Mock Tests
 
-The registry source code is defined such that most effectful code is abstracted by the [`App.Effect`](./app/src/App/Effect) modules. This allows us to mock those effects for testing purposes. For example, the `publish` function will download packages from S3 using the `STORAGE` effect, publish documentation to Pursuit with the `PURSUIT` effect, write to the registry repository with the `REGISTRY` effect, fetch data from remote repositories with the `GITHUB` effect, and more.
+The registry uses [Iris services](./app/src/App/Effect) to separate package operations from their dependencies. For example, `publish` requires `Has PublishServices s`. The [server](./app/src/App/Server/Env.purs) builds those services with `Assembly.do`. It chooses the logger first so that a download through `Storage` records its progress against the right job.
 
-We obviously don't want to perform these effects in our tests, but we still want to test that the `publish` function behaves as expected. If you are writing a test for a function written in `Run (SOME_EFFECT + r) a`, like `publish`, then you will need to mock effects when writing your tests. You can see the mock implementations in the [`Registry.Test.Assert.Run`](./app/test/Test/Assert/Run.purs) module.
+Tests supply the same services with `Eff.provide`. See [`runPublishMock`](./app/test/Test/Assert/Eff.purs) for an example that keeps the registry and tarballs across retries. To simulate a partial upload, the test storage service writes the tarball and then calls `Eff.fail`. The retry must verify the stored tarball before it can finish publishing.
 
-The mock tests use fixtures to represent remote resources. For example, instead of a remote S3 bucket we have the [`registry-storage`](./app/fixtures/registry-storage/) fixtures; this directory is our 'storage backend' and we can 'download' tarballs from it and 'upload' tarballs to it. Instead of accessing arbitrary GitHub repositories we have the [`github-packages`](./app/fixtures/github-packages/) fixtures. Instead of the upstream registry, registry-index, and package-sets repositories, we have e.g. the [`registry-index`](./app/fixtures/registry-index) fixtures.
-
-The function under test will only have access to data in these fixtures.
+Use the [tarballs](./app/fixtures/registry-storage/), [package sources](./app/fixtures/github-packages/), and [manifest index](./app/fixtures/registry-index) in `app/fixtures` instead of calling external services. For smaller tests, start with `emptyRegistryRead` or `emptyStorage` and override only the methods you expect the test to call.
 
 ### Notes on Mocking External Services
 

@@ -8,6 +8,7 @@ import Data.Map as Map
 import Data.Set as Set
 import Effect.Aff as Aff
 import Effect.Ref as Ref
+import Iris.Effect.Eff as Eff
 import Registry.API.V1 (Job(..), SortOrder(..))
 import Registry.API.V1 as V1
 import Registry.App.SQLite as SQLite
@@ -15,10 +16,8 @@ import Registry.App.Server.MatrixBuilder as MatrixBuilder
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Solver as Solver
-import Registry.Test.Assert.Run (runBaseEffects, runRegistryMock)
+import Registry.Test.Assert.Eff (runBaseEffects, runRegistryMock)
 import Registry.Test.Utils as Utils
-import Run as Run
-import Run.Except as Except
 import Test.Registry.App.SQLite (withDatabaseAff)
 import Test.Spec as Spec
 import Test.Spec.Assertions as Assert
@@ -151,12 +150,12 @@ spec = do
           ]
       for_ cases \{ solve, plans } -> liftAff $ withDatabaseAff \db -> do
         let
-          enqueue { name, version, compiler, resolutions } = Run.liftEffect $ void $ SQLite.insertMatrixJob db
+          enqueue { name, version, compiler, resolutions } = Eff.liftEffect $ void $ SQLite.insertMatrixJob db
             { packageName: name, packageVersion: version, compilerVersion: compiler, payload: resolutions }
           queued = liftEffect $ SQLite.selectJobs db { since: bottom, until: top, order: ASC, includeCompleted: false }
         interrupted <- Aff.attempt $ runBaseEffects $ solve solverData \plan -> do
           enqueue plan
-          Except.throw "interrupted"
+          Eff.fail "interrupted"
         case interrupted of
           Left error | Aff.message error == "interrupted" -> pure unit
           _ -> Assert.fail "Expected scheduling to be interrupted after its first enqueue."

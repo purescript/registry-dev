@@ -4,11 +4,9 @@ module Registry.App.Prelude
   , Retry
   , RetryResult(..)
   , URL
-  , class Functor2
   , defaultRetry
   , formatPackageVersion
   , fromJust'
-  , map2
   , mapKeys
   , module Either
   , module Extra
@@ -94,9 +92,6 @@ import Type.Proxy (Proxy(..)) as Extra
 import Type.Row (type (+)) as Extra
 
 type URL = String
-
-class Functor2 (c :: Type -> Type -> Type) where
-  map2 :: forall a b z. (a -> b) -> c z a -> c z b
 
 -- | The location of the .gitignored scratch directory
 scratchDir :: Extra.FilePath

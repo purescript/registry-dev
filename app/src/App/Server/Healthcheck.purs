@@ -8,8 +8,8 @@ import Effect.Aff as Aff
 import Effect.Class.Console as Console
 import Effect.Ref as Ref
 import Fetch as Fetch
-import Registry.App.Effect.Db as Db
-import Registry.App.Server.Env (ServerEnv, runEffects)
+import Registry.App.SQLite as SQLite
+import Registry.App.Server.Env (ServerEnv)
 import Registry.App.Server.Env as Env
 import Registry.Foreign.Console as Console.Foreign
 
@@ -19,7 +19,7 @@ run :: ServerEnv -> String -> Aff Unit
 run env url = Aff.delay (Milliseconds 60_000.0) *> loop
   where
   loop = do
-    database <- runEffects env $ void Db.selectNextPublishJob
+    database <- Aff.attempt $ liftEffect (SQLite.selectNextPublishJob env.db) >>= either (Aff.throwError <<< Aff.error) pure
     executor <- liftEffect $ Ref.read env.executorStatus
     let
       health = case database of

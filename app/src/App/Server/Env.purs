@@ -2,38 +2,29 @@ module Registry.App.Server.Env where
 
 import Registry.App.Prelude hiding ((/))
 
-import Data.Codec.JSON as CJ
 import Data.Formatter.DateTime as Formatter.DateTime
 import Data.String as String
-import Effect.Aff as Aff
 import Effect.Ref as Ref
-import HTTPurple (JsonDecoder(..), JsonEncoder(..), Request, Response)
-import HTTPurple as HTTPurple
-import HTTPurple.Status as Status
+import Iris.Effect (type (&), None)
+import Iris.Effect.Assembly (Assembly)
+import Iris.Effect.Assembly as Assembly
+import Iris.Effect.Eff as Eff
 import Node.Path as Path
-import Registry.API.V1 (JobId, Route)
-import Registry.API.V1 as V1
-import Registry.App.API (COMPILER_CACHE, PURS_GRAPH_CACHE, _compilerCache, _pursGraphCache)
+import Registry.API.V1 (JobId)
+import Registry.App.API (BuildCache(..), PublishServices)
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Cache (CacheRef)
-import Registry.App.Effect.Cache as Cache
-import Registry.App.Effect.Db (DB)
-import Registry.App.Effect.Db as Db
-import Registry.App.Effect.Env (PACCHETTIBOTTI_ENV, RESOURCE_ENV, ResourceEnv)
+import Registry.App.Effect.Db (Db(..))
+import Registry.App.Effect.Env (ResourceEnv)
 import Registry.App.Effect.Env as Env
-import Registry.App.Effect.GitHub (GITHUB)
+import Registry.App.Effect.GitHub (GitHub)
 import Registry.App.Effect.GitHub as GitHub
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
-import Registry.App.Effect.PackageSets (PACKAGE_SETS)
+import Registry.App.Effect.PackageSets (PackageSets)
 import Registry.App.Effect.PackageSets as PackageSets
-import Registry.App.Effect.Pursuit (PURSUIT)
 import Registry.App.Effect.Pursuit as Pursuit
-import Registry.App.Effect.Registry (REGISTRY)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.Effect.Source (SOURCE)
 import Registry.App.Effect.Source as Source
-import Registry.App.Effect.Storage (STORAGE)
 import Registry.App.Effect.Storage as Storage
 import Registry.App.SQLite (SQLite)
 import Registry.App.SQLite as SQLite
@@ -41,15 +32,10 @@ import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Octokit (GitHubToken, Octokit)
 import Registry.Foreign.Octokit as Octokit
 import Registry.Internal.Format as Internal.Format
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 
 type ServerEnvVars =
   { token :: GitHubToken
   , publicKey :: String
-  , privateKey :: String
   , spacesKey :: String
   , spacesSecret :: String
   , resourceEnv :: ResourceEnv
@@ -62,25 +48,23 @@ readServerEnvVars = do
   Env.loadEnvFile ".env"
   token <- Env.lookupRequired Env.pacchettibottiToken
   publicKey <- Env.lookupRequired Env.pacchettibottiED25519Pub
-  privateKey <- Env.lookupRequired Env.pacchettibottiED25519
   spacesKey <- Env.lookupRequired Env.spacesKey
   spacesSecret <- Env.lookupRequired Env.spacesSecret
   resourceEnv <- Env.lookupResourceEnv
   isReadOnly <- Env.lookupWithDefault Env.readOnly false
-  pure { token, publicKey, privateKey, spacesKey, spacesSecret, resourceEnv, readOnly: isReadOnly }
+  pure { token, publicKey, spacesKey, spacesSecret, resourceEnv, readOnly: isReadOnly }
 
 data ExecutorStatus = Initializing | Operational | Paused | Restarting
 
 type ServerEnv =
   { cacheDir :: FilePath
   , logsDir :: FilePath
-  , githubCacheRef :: CacheRef
-  , registryCacheRef :: CacheRef
+  , githubCacheRef :: GitHub.CacheRef
+  , registryCacheRef :: Registry.CacheRef
   , octokit :: Octokit
   , vars :: ServerEnvVars
   , debouncer :: Registry.Debouncer
   , db :: SQLite
-  , jobId :: Maybe JobId
   , executorStatus :: Ref ExecutorStatus
   }
 
@@ -92,8 +76,8 @@ createServerEnv = do
   let logsDir = Path.concat [ scratchDir, "logs" ]
   for_ [ cacheDir, logsDir ] FS.Extra.ensureDirectory
 
-  githubCacheRef <- Cache.newCacheRef
-  registryCacheRef <- Cache.newCacheRef
+  githubCacheRef <- GitHub.newCacheRef
+  registryCacheRef <- Registry.newCacheRef
 
   octokit <- Octokit.newOctokit vars.token vars.resourceEnv.githubApiUrl
   debouncer <- Registry.newDebouncer
@@ -101,9 +85,6 @@ createServerEnv = do
 
   db <- liftEffect $ SQLite.connect
     { database: vars.resourceEnv.databaseUrl.path
-    -- To see all database queries logged in the terminal, use this instead
-    -- of 'mempty'. Turned off by default because this is so verbose.
-    -- Run.runBaseEffect <<< Log.interpret (Log.handleTerminal Normal) <<< Log.info
     , logger: mempty
     }
 
@@ -116,46 +97,29 @@ createServerEnv = do
     , vars
     , octokit
     , db
-    , jobId: Nothing
     , executorStatus
     }
 
-type ServerEffects = (RESOURCE_ENV + PACCHETTIBOTTI_ENV + REGISTRY + PACKAGE_SETS + STORAGE + PURSUIT + SOURCE + DB + GITHUB + COMPILER_CACHE + PURS_GRAPH_CACHE + LOG + EXCEPT String + AFF + EFFECT ())
+type ServerServices = PublishServices & Db & GitHub & PackageSets
 
-runServer
-  :: ServerEnv
-  -> (ServerEnv -> Request Route -> Run ServerEffects Response)
-  -> Request Route
-  -> Aff Response
-runServer env router' request = do
-  result <- runEffects env (router' env request)
-  case result of
-    Left error -> HTTPurple.badRequest (Aff.message error)
-    Right response -> pure response
-
-jsonDecoder :: forall a. CJ.Codec a -> JsonDecoder CJ.DecodeError a
-jsonDecoder codec = JsonDecoder (parseJson codec)
-
-jsonEncoder :: forall a. CJ.Codec a -> JsonEncoder a
-jsonEncoder codec = JsonEncoder (stringifyJson codec)
-
-jsonOk :: forall m a. MonadAff m => CJ.Codec a -> a -> m Response
-jsonOk codec datum = HTTPurple.ok' HTTPurple.jsonHeaders $ HTTPurple.toJson (jsonEncoder codec) datum
-
-jsonCreated :: forall m a. MonadAff m => CJ.Codec a -> a -> m Response
-jsonCreated codec datum = HTTPurple.response' Status.created HTTPurple.jsonHeaders $ HTTPurple.toJson (jsonEncoder codec) datum
-
-runEffects :: forall a. ServerEnv -> Run ServerEffects a -> Aff (Either Aff.Error a)
-runEffects env operation = Aff.attempt do
+logger :: ServerEnv -> Maybe JobId -> Effect Log
+logger env jobId = do
   today <- nowUTC
   let logFile = String.take 10 (Formatter.DateTime.format Internal.Format.iso8601Date today) <> ".log"
   let logPath = Path.concat [ env.logsDir, logFile ]
+  pure $ Log.terminal Verbose <> Log.file logPath <> maybe mempty (Log.job env.db) jobId
+
+-- Build services after choosing the job so captured logs and commits agree.
+services :: ServerEnv -> Maybe JobId -> Assembly None String ServerServices
+services env jobId = do
   let
+    { githubApiUrl, pursuitApiUrl, s3ApiUrl, s3BucketUrl } = env.vars.resourceEnv
+    cache = env.cacheDir
     writeMode
       | env.vars.readOnly = Registry.ReadOnly
       | otherwise = Registry.CommitAs (Git.pacchettibottiCommitter env.vars.token)
     registryEnv =
-      { jobId: env.jobId
+      { jobId
       , repos: Registry.defaultRepos
       , pull: Git.ForceClean
       , write: writeMode
@@ -163,40 +127,15 @@ runEffects env operation = Aff.attempt do
       , debouncer: env.debouncer
       , cacheRef: env.registryCacheRef
       }
-  operation
-    # PackageSets.interpret (PackageSets.handle { workdir: scratchDir })
-    # Registry.interpretWrite (Registry.handleWrite registryEnv)
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # Pursuit.interpret (if env.vars.readOnly then Pursuit.handlePure else Pursuit.handleAff env.vars.token)
-    # Storage.interpret (if env.vars.readOnly then Storage.handleReadOnly env.cacheDir else Storage.handleS3 { s3: { key: env.vars.spacesKey, secret: env.vars.spacesSecret }, cache: env.cacheDir })
-    # Source.interpret Source.handle
-    # GitHub.interpret (GitHub.handle { octokit: env.octokit, cache: env.cacheDir, ref: env.githubCacheRef })
-    # Cache.interpret _compilerCache (Cache.handleFs env.cacheDir)
-    # Cache.interpret _pursGraphCache (Cache.handleFs env.cacheDir)
-    # Except.catch
-        ( \msg -> do
-            finishedAt <- nowUTC
-            case env.jobId of
-              -- Important to make sure that we mark the job as completed
-              Just jobId -> Db.finishJob
-                { jobId
-                , finishedAt
-                , success: false
-                , disposition: Nothing
-                , error: Just { code: V1.JobFailed, message: msg }
-                }
-              Nothing -> pure unit
-            Log.error msg *> Run.liftAff (Aff.throwError (Aff.error msg))
-        )
-    # Db.interpret (Db.handleSQLite { db: env.db })
-    # Log.interpret
-        ( \log -> case env.jobId of
-            Nothing -> Log.handleTerminal Verbose log *> Log.handleFs Verbose logPath log
-            Just jobId ->
-              Log.handleTerminal Verbose log
-                *> Log.handleFs Verbose logPath log
-                *> Log.handleDb { db: env.db, job: jobId } log
-        )
-    # Env.runPacchettiBottiEnv { publicKey: env.vars.publicKey, privateKey: env.vars.privateKey }
-    # Env.runResourceEnv env.vars.resourceEnv
-    # Run.runBaseAff'
+    s3 = { key: env.vars.spacesKey, secret: env.vars.spacesSecret }
+  Assembly.do
+    Assembly.service (Eff.liftEffect (logger env jobId))
+    Assembly.provide (Db env.db)
+    Assembly.provide (BuildCache cache)
+    Assembly.service (GitHub.live { octokit: env.octokit, cache, ref: env.githubCacheRef, githubApiUrl })
+    Assembly.service (Registry.liveRead registryEnv)
+    Assembly.service (Registry.liveWrite registryEnv)
+    Assembly.service Source.live
+    Assembly.service (if env.vars.readOnly then pure Pursuit.readOnly else Pursuit.live env.vars.token pursuitApiUrl)
+    Assembly.service (if env.vars.readOnly then Storage.readOnly { cache, s3ApiUrl } else Storage.live { s3, cache, s3ApiUrl, s3BucketUrl })
+    Assembly.service (PackageSets.live scratchDir)

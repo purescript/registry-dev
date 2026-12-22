@@ -1,4 +1,4 @@
--- | An effect for reading common data from an environment.
+-- | Read common data from an environment.
 -- |
 -- | Configuration Philosophy:
 -- | - Production infrastructure URLs are hardcoded here
@@ -18,10 +18,7 @@ import Effect.Exception as Exception
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
 import Node.Process as Process
-import Registry.Foreign.Octokit (GitHubToken(..), IssueNumber)
-import Run (Run)
-import Run.Reader (Reader)
-import Run.Reader as Run.Reader
+import Registry.Foreign.Octokit (GitHubToken(..))
 
 type ResourceEnv =
   { dhallTypes :: FilePath
@@ -33,19 +30,6 @@ type ResourceEnv =
   , registryApiUrl :: URL
   , healthchecksUrl :: Maybe URL
   }
-
--- | An effect for various external resources (files, databases, API endpoints,
--- | and so on) that the registry needs to connect to.
-type RESOURCE_ENV r = (resourceEnv :: Reader ResourceEnv | r)
-
-_resourceEnv :: Proxy "resourceEnv"
-_resourceEnv = Proxy
-
-askResourceEnv :: forall r. Run (RESOURCE_ENV + r) ResourceEnv
-askResourceEnv = Run.Reader.askAt _resourceEnv
-
-runResourceEnv :: forall r a. ResourceEnv -> Run (RESOURCE_ENV + r) a -> Run r a
-runResourceEnv = Run.Reader.runReaderAt _resourceEnv
 
 lookupResourceEnv :: forall m. MonadEffect m => m ResourceEnv
 lookupResourceEnv = do
@@ -70,56 +54,6 @@ lookupResourceEnv = do
     , registryApiUrl: registryApiUrlEnv
     , healthchecksUrl: healthchecksUrlEnv
     }
-
--- | Environment fields available in the GitHub Event environment, namely
--- | pointers to the user who created the event and the issue associated with it.
-type GitHubEventEnv =
-  { username :: String
-  , issue :: IssueNumber
-  }
-
-type GITHUB_EVENT_ENV r = (githubEventEnv :: Reader GitHubEventEnv | r)
-
-_githubEventEnv :: Proxy "githubEventEnv"
-_githubEventEnv = Proxy
-
-askGitHubEvent :: forall r. Run (GITHUB_EVENT_ENV + r) GitHubEventEnv
-askGitHubEvent = Run.Reader.askAt _githubEventEnv
-
-runGitHubEventEnv :: forall r a. GitHubEventEnv -> Run (GITHUB_EVENT_ENV + r) a -> Run r a
-runGitHubEventEnv = Run.Reader.runReaderAt _githubEventEnv
-
--- | Environment fields available when the process provides @pacchettibotti
--- | credentials for sensitive authorized actions.
---
--- PacchettiBotti's keys are stored in base64-encoded strings in the
--- environment. To regenerate SSH keys for pacchettibotti:
---
--- 1. Generate the keypair
--- $ ssh-keygen -t ed25519 -C "pacchettibotti@purescript.org"
---
--- 2. Encode the keypair (run this for both public and private):
--- $ cat id_ed25519 | base64 | tr -d \\n
--- $ cat id_ed25519.pub | base64 | tr -d \\n
---
--- 3. Store the results in 1Password and in GitHub secrets storage.
-type PacchettiBottiEnv =
-  { publicKey :: String
-  , privateKey :: String
-  }
-
-type PACCHETTIBOTTI_ENV r = (pacchettiBottiEnv :: Reader PacchettiBottiEnv | r)
-
-_pacchettiBottiEnv :: Proxy "pacchettiBottiEnv"
-_pacchettiBottiEnv = Proxy
-
-askPacchettiBotti :: forall r. Run (PACCHETTIBOTTI_ENV + r) PacchettiBottiEnv
-askPacchettiBotti = Run.Reader.askAt _pacchettiBottiEnv
-
-runPacchettiBottiEnv :: forall r a. PacchettiBottiEnv -> Run (PACCHETTIBOTTI_ENV + r) a -> Run r a
-runPacchettiBottiEnv = Run.Reader.runReaderAt _pacchettiBottiEnv
-
--- ENV VARS
 
 -- | Loads the environment from a .env file, if one exists.
 loadEnvFile :: FilePath -> Aff Unit
@@ -253,6 +187,17 @@ serverPort = EnvKey { key: "SERVER_PORT", decode: \s -> note ("Invalid port: " <
 pacchettibottiToken :: EnvKey GitHubToken
 pacchettibottiToken = EnvKey { key: "PACCHETTIBOTTI_TOKEN", decode: decodeGitHubToken }
 
+-- PacchettiBotti's keys are stored in base64-encoded strings in the
+-- environment. To regenerate SSH keys for pacchettibotti:
+--
+-- 1. Generate the keypair
+-- $ ssh-keygen -t ed25519 -C "pacchettibotti@purescript.org"
+--
+-- 2. Encode the keypair (run this for both public and private):
+-- $ cat id_ed25519 | base64 | tr -d \\n
+-- $ cat id_ed25519.pub | base64 | tr -d \\n
+--
+-- 3. Store the results in 1Password and in GitHub secrets storage.
 -- | A base64-encoded ED25519 SSH private key for the @pacchettibotti user at the
 -- | PACCHETTIBOTTI_ED25519 key.
 pacchettibottiED25519 :: EnvKey String

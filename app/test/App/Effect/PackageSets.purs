@@ -5,24 +5,24 @@ import Registry.App.Prelude
 import Data.Map as Map
 import Data.Set as Set
 import Effect.Aff as Aff
+import Iris.Effect.Eff as Eff
+import Iris.Effect.Environment ((&))
+import Iris.Effect.Environment as Environment
 import Node.FS.Sync as FS.Sync
 import Node.Path as Path
-import Registry.App.Effect.Log (Log(..))
-import Registry.App.Effect.Log as Log
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.PackageSets (Change(..))
 import Registry.App.Effect.PackageSets as PackageSets
 import Registry.App.Effect.Registry (RegistryRead(..))
-import Registry.App.Effect.Registry as Registry
-import Registry.App.Effect.Storage as Storage
+import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Tmp as Tmp
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Test.Assert as Assert
+import Registry.Test.Assert.Eff as Test.Eff
 import Registry.Test.Utils as Utils
 import Registry.Version as Version
-import Run as Run
-import Run.Except as Except
 import Test.Spec as Spec
 
 spec :: Spec.Spec Unit
@@ -38,20 +38,34 @@ spec = do
           FS.Extra.ensureDirectory output
           when hasBackup $ FS.Extra.ensureDirectory backup
           -- Stop at installation, after recovery but before invoking a compiler.
-          result <- PackageSets.upgradeAtomic (PackageSet oldSet) oldSet.compiler Map.empty
-            # PackageSets.interpret (PackageSets.handle { workdir: tmp })
-            # Registry.interpretRead
-                ( case _ of
-                    ReadMetadata _ reply -> pure $ reply $ Right Nothing
-                    _ -> Except.throw "Unexpected registry operation"
-                )
-            # Storage.interpret (\_ -> Except.throw "Unexpected storage operation")
-            # Log.interpret (\(Log _ _ next) -> pure next)
-            # Except.runExcept
-            # Run.runBaseAff'
+          let
+            RegistryRead ops = Test.Eff.emptyRegistryRead
+            registry = RegistryRead ops { readMetadata = \_ -> pure Nothing }
+            services = registry & Test.Eff.emptyStorage & (mempty :: Log)
+          result <- Iris.toAff do
+            packageSets <- Eff.provide services (PackageSets.live tmp)
+            Eff.provide (Environment.singleton packageSets) $ PackageSets.upgradeAtomic (PackageSet oldSet) oldSet.compiler Map.empty
           result `Assert.shouldEqual` Left "No metadata found for missing@1.0.0"
           liftEffect (FS.Sync.exists output) >>= (_ `Assert.shouldEqual` not hasBackup)
           liftEffect (FS.Sync.exists backup) >>= (_ `Assert.shouldEqual` false)
+
+  Spec.it "Falls back to sequential upgrades only for a rejected atomic batch" do
+    let
+      changes = Map.singleton (fst assert) Remove
+      run atomic = do
+        let
+          service = PackageSets.PackageSets
+            { upgradeAtomic: \_ _ _ -> atomic
+            , upgradeSequential: \_ _ _ -> pure Nothing
+            }
+        Iris.toAff $ Eff.provide (Environment.singleton service) $
+          PackageSets.upgradeSequential packageSet (un PackageSet packageSet).compiler changes
+    accepted <- run (pure (Right packageSet))
+    accepted `Assert.shouldEqual` Right (Just { failed: Map.empty, succeeded: changes, result: packageSet })
+    rejected <- run (pure (Left "compilation failed"))
+    rejected `Assert.shouldEqual` Right Nothing
+    failed <- run (Eff.fail "missing compiler")
+    failed `Assert.shouldEqual` Left "missing compiler"
 
   Spec.it "Reports package set changelog correctly" do
     let

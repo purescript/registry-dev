@@ -8,9 +8,9 @@ import Dodo as Dodo
 import Effect.Ref as Ref
 import Iris.Effect.Assembly as Assembly
 import Iris.Effect.Eff as Eff
+import Registry.App.Effect.Log (Log(..))
+import Registry.App.Effect.Registry (RegistryRead(..))
 import Registry.App.Iris.Aff as Iris
-import Registry.App.Iris.Log (Log(..))
-import Registry.App.Iris.Registry (RegistryRead(..))
 import Registry.ManifestIndex as ManifestIndex
 import Registry.Scripts.PackageSetUpdater as Updater
 import Registry.Test.Utils as Utils
@@ -32,6 +32,9 @@ main = runSpecAndExitProcess [ consoleReporter ] $ Spec.describe "PackageSetUpda
     release version = Tuple version [ "0.15.10" ]
     reads =
       { readLatestPackageSet: pure (Just packageSet)
+      , readAllPackageSets: Eff.fail "unexpected package sets read"
+      , readMetadata: \_ -> Eff.fail "unexpected single metadata read"
+      , readManifest: \_ _ -> Eff.fail "unexpected single manifest read"
       , readAllMetadata: pure $ Map.fromFoldable
           [ Utils.unsafeMetadata "candidate" [ release "2.0.0", release "1.0.0" ]
           , Utils.unsafeMetadata "unchanged" [ release "1.0.0" ]

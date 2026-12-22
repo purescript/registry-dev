@@ -10,13 +10,14 @@ import Data.Codec.JSON.Common as CJ.Common
 import Data.Codec.JSON.Record as CJ.Record
 import Data.Foldable (foldMap)
 import Data.String as String
+import Iris.Effect (class Has)
+import Iris.Effect.Eff (Eff)
 import Node.ChildProcess.Types (Exit(..))
 import Node.Library.Execa as Execa
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
+import Registry.App.Iris.Aff as Iris
 import Registry.Version as Version
-import Run (AFF, Run)
-import Run as Run
 
 -- | The minimum compiler version that supports 'purs graph'
 minPursGraph :: Version
@@ -209,21 +210,22 @@ isCompilerRaceCondition failure = case failure of
 -- | Package builds that exhaust the heap get one serial, compacting attempt with
 -- | the same heap limit, using the profile already used for whole package sets.
 compile
-  :: forall r
-   . { globs :: Array FilePath, profile :: CompileProfile, version :: Maybe Version, cwd :: Maybe FilePath }
-  -> Run (LOG + AFF + r) (Either CompilerFailure String)
+  :: forall s
+   . Has Log s
+  => { globs :: Array FilePath, profile :: CompileProfile, version :: Maybe Version, cwd :: Maybe FilePath }
+  -> Eff s String (Either CompilerFailure String)
 compile { globs, profile, version, cwd } = go 1
   where
   maxRetries = 3
 
-  go :: Int -> Run (LOG + AFF + r) (Either CompilerFailure String)
+  go :: Int -> Eff s String (Either CompilerFailure String)
   go attempt = do
-    result <- Run.liftAff $ callCompiler { command: Compile { globs, profile }, version, cwd }
+    result <- Iris.fromAff $ callCompiler { command: Compile { globs, profile }, version, cwd }
     case result of
       Left err | isCompilerHeapExhaustion err -> case profile of
         PackageBuild -> do
           Log.warn "Compiler heap exhausted; retrying once with serial compilation and compacting GC at the same heap limit."
-          Run.liftAff $ callCompiler { command: Compile { globs, profile: PackageSetBuild }, version, cwd }
+          Iris.fromAff $ callCompiler { command: Compile { globs, profile: PackageSetBuild }, version, cwd }
         PackageSetBuild -> pure result
       Left err | isCompilerRaceCondition err && attempt < maxRetries -> do
         Log.warn $ "Compiler race condition detected (attempt " <> show attempt <> "/" <> show maxRetries <> "), retrying..."

@@ -21,6 +21,10 @@ import Effect.Aff as Aff
 import Effect.Class.Console as Console
 import Fetch (Method(..))
 import Fetch as Fetch
+import Iris.Effect (class Has, type (&))
+import Iris.Effect.Assembly as Assembly
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import JSON as JSON
 import JSON.Object as CJ.Object
 import Node.FS.Aff as FS.Aff
@@ -29,13 +33,12 @@ import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.API as API
 import Registry.App.Auth as Auth
-import Registry.App.Effect.Cache as Cache
-import Registry.App.Effect.Env (GITHUB_EVENT_ENV, PACCHETTIBOTTI_ENV, RESOURCE_ENV)
 import Registry.App.Effect.Env as Env
-import Registry.App.Effect.GitHub (GITHUB)
+import Registry.App.Effect.GitHub (GitHub)
 import Registry.App.Effect.GitHub as GitHub
-import Registry.App.Effect.Log (LOG)
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
+import Registry.App.Iris.Aff as Iris
 import Registry.Constants as Constants
 import Registry.Foreign.JsonRepair as JsonRepair
 import Registry.Foreign.Octokit (GitHubToken, IssueNumber(..), Octokit)
@@ -43,10 +46,6 @@ import Registry.Foreign.Octokit as Octokit
 import Registry.Internal.Format as Internal.Format
 import Registry.Operation (AuthenticatedData, AuthenticatedPackageOperation(..), PackageOperation(..), PackageSetOperation(..))
 import Registry.Operation as Operation
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 
 main :: Effect Unit
 main = launchAff_ $ do
@@ -70,25 +69,20 @@ main = launchAff_ $ do
 runGitHubIssue :: GitHubEventEnv -> Aff (Either String Boolean)
 runGitHubIssue env = do
   let cache = Path.concat [ scratchDir, ".cache" ]
-  githubCacheRef <- Cache.newCacheRef
+  ref <- GitHub.newCacheRef
 
   let
-    run :: forall a. Run (GITHUB + RESOURCE_ENV + PACCHETTIBOTTI_ENV + GITHUB_EVENT_ENV + LOG + EXCEPT String + AFF + EFFECT + ()) a -> Aff (Either String a)
-    run action = action
-      # GitHub.interpret (GitHub.handle { octokit: env.octokit, cache, ref: githubCacheRef })
-      # Except.runExcept
-      # Env.runResourceEnv env.resourceEnv
-      # Env.runGitHubEventEnv { username: env.username, issue: env.issue }
-      # Env.runPacchettiBottiEnv { publicKey: env.publicKey, privateKey: env.privateKey }
-      # Log.interpret (Log.handleTerminal env.logVerbosity)
-      # Run.runBaseAff'
+    services = Assembly.closed Assembly.do
+      Assembly.provide (Log.terminal env.logVerbosity)
+      Assembly.service (GitHub.live { octokit: env.octokit, cache, ref, githubApiUrl: env.resourceEnv.githubApiUrl })
+    signer = { username: env.username, privateKey: env.privateKey }
 
-  run do
+  Iris.toAff $ Assembly.run services do
     -- Determine endpoint and prepare the JSON payload
     { endpoint, jsonBody } <- case env.operation of
       Left packageSetOp@(PackageSetUpdate payload) -> do
         -- Sign with pacchettibotti if submitter is a trustee
-        request <- signPackageSetIfTrustee packageSetOp payload
+        request <- signPackageSetIfTrustee signer packageSetOp payload
         pure
           { endpoint: "/v1/package-sets"
           , jsonBody: JSON.print $ CJ.encode Operation.packageSetUpdateRequestCodec request
@@ -101,7 +95,7 @@ runGitHubIssue env = do
 
       Right (Authenticated auth) -> do
         -- Re-sign with pacchettibotti if submitter is a trustee
-        signed <- signPacchettiBottiIfTrustee auth
+        signed <- signPacchettiBottiIfTrustee signer auth
         let
           endpoint = case signed.payload of
             Unpublish _ -> "/v1/unpublish"
@@ -111,14 +105,14 @@ runGitHubIssue env = do
     -- Submit to the registry API
     let registryApiUrl = env.resourceEnv.registryApiUrl
     Log.debug $ "Submitting to " <> registryApiUrl <> endpoint
-    submitResult <- Run.liftAff $ submitJob (registryApiUrl <> endpoint) jsonBody
+    submitResult <- Iris.fromAff $ submitJob (registryApiUrl <> endpoint) jsonBody
     case submitResult of
-      Left err -> Except.throw $ "Failed to submit job: " <> err
+      Left err -> Eff.fail $ "Failed to submit job: " <> err
       Right (DuplicateJob { jobId }) -> do
         let jobIdStr = unwrap jobId
         let logsUrl = Constants.dashboardUrl <> "/#/jobs/" <> jobIdStr
         Log.debug $ "Duplicate job: " <> jobIdStr
-        Run.liftAff $ void $ Octokit.request env.octokit $ Octokit.createCommentRequest
+        Iris.fromAff $ void $ Octokit.request env.octokit $ Octokit.createCommentRequest
           { address: Constants.registry
           , issue: env.issue
           , body: "Duplicate job: `" <> jobIdStr <> "`\nLogs: " <> logsUrl
@@ -130,7 +124,7 @@ runGitHubIssue env = do
         Log.debug $ "Job created: " <> jobIdStr
 
         -- Post initial comment with job ID
-        Run.liftAff $ void $ Octokit.request env.octokit $ Octokit.createCommentRequest
+        Iris.fromAff $ void $ Octokit.request env.octokit $ Octokit.createCommentRequest
           { address: Constants.registry
           , issue: env.issue
           , body: "Job started: `" <> jobIdStr <> "`\nLogs: " <> logsUrl
@@ -169,30 +163,31 @@ submitJob url body = do
 -- | Poll a job until it completes, posting logs as GitHub comments.
 -- | Returns true if the job succeeded, false otherwise.
 pollAndReport
-  :: forall r
-   . Octokit
+  :: forall s e
+   . Has Log s
+  => Octokit
   -> IssueNumber
   -> PollConfig
   -> URL
   -> V1.JobId
-  -> Run (LOG + EXCEPT String + AFF + r) Boolean
+  -> Eff s e Boolean
 pollAndReport octokit issue pollConfig registryApiUrl jobId = go Nothing 0
   where
   maxConsecutiveErrors :: Int
   maxConsecutiveErrors = 5
 
-  go :: Maybe DateTime -> Int -> Run (LOG + EXCEPT String + AFF + r) Boolean
+  go :: Maybe DateTime -> Int -> Eff s e Boolean
   go lastTimestamp consecutiveErrors
     | consecutiveErrors >= maxConsecutiveErrors = do
-        Run.liftAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
+        Iris.fromAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
           { address: Constants.registry
           , issue
           , body: "❌ Failed to poll job status after " <> show maxConsecutiveErrors <> " consecutive errors"
           }
         pure false
     | otherwise = do
-        Run.liftAff $ Aff.delay pollConfig.interval
-        result <- Run.liftAff $ fetchJob registryApiUrl jobId lastTimestamp
+        Iris.fromAff $ Aff.delay pollConfig.interval
+        result <- Iris.fromAff $ fetchJob registryApiUrl jobId lastTimestamp
         case result of
           Left err -> do
             Log.error $ "Error polling job: " <> err
@@ -210,7 +205,7 @@ pollAndReport octokit issue pollConfig registryApiUrl jobId = go Nothing 0
               let
                 formatLog l = "[" <> V1.printLogLevel l.level <> "] " <> l.message
                 logText = String.joinWith "\n" $ map formatLog newLogs
-              Run.liftAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
+              Iris.fromAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
                 { address: Constants.registry
                 , issue
                 , body: "```\n" <> logText <> "\n```"
@@ -220,14 +215,14 @@ pollAndReport octokit issue pollConfig registryApiUrl jobId = go Nothing 0
             case info.finishedAt of
               Just _ -> do
                 let statusMsg = if info.success then "✅ Job completed successfully" else "❌ Job failed"
-                Run.liftAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
+                Iris.fromAff $ void $ Octokit.request octokit $ Octokit.createCommentRequest
                   { address: Constants.registry
                   , issue
                   , body: statusMsg
                   }
                 -- Close the issue on success, leave open on failure
                 when info.success do
-                  Run.liftAff $ void $ Octokit.request octokit $ Octokit.closeIssueRequest
+                  Iris.fromAff $ void $ Octokit.request octokit $ Octokit.closeIssueRequest
                     { address: Constants.registry
                     , issue
                     }
@@ -435,11 +430,13 @@ decodeIssueEvent json = lmap CJ.DecodeError.print do
 -- pacchettibotti will re-sign it and add itself as an owner before continuing
 -- with the authenticated operation.
 signPacchettiBottiIfTrustee
-  :: forall r
-   . AuthenticatedData
-  -> Run (GITHUB + PACCHETTIBOTTI_ENV + GITHUB_EVENT_ENV + LOG + EXCEPT String + r) AuthenticatedData
-signPacchettiBottiIfTrustee auth = do
-  GitHub.listTeamMembers API.packagingTeam >>= case _ of
+  :: forall s
+   . Has (GitHub & Log) s
+  => { username :: String, privateKey :: String }
+  -> AuthenticatedData
+  -> Eff s String AuthenticatedData
+signPacchettiBottiIfTrustee { username, privateKey } auth = do
+  Eff.attempt (GitHub.listTeamMembers API.packagingTeam) >>= case _ of
     Left githubError -> do
       Log.warn $ Array.fold
         [ "Unable to fetch members of packaging team, not verifying whether requestor is a member of @purescript/packaging: "
@@ -447,12 +444,10 @@ signPacchettiBottiIfTrustee auth = do
         ]
       pure auth
     Right members -> do
-      { username } <- Env.askGitHubEvent
       if Array.elem username members then do
         Log.info "Authenticated payload submitted by a registry trustee, re-signing with pacchettibotti keys."
-        { privateKey } <- Env.askPacchettiBotti
         signature <- case Auth.signPayload { privateKey, rawPayload: auth.rawPayload } of
-          Left _ -> Except.throw "Error signing transfer. cc: @purescript/packaging"
+          Left _ -> Eff.fail "Error signing transfer. cc: @purescript/packaging"
           Right signature -> pure signature
         pure $ auth { signature = signature }
       else do
@@ -462,13 +457,15 @@ signPacchettiBottiIfTrustee auth = do
 -- | Sign a package set update with pacchettibotti's key if the submitter is a trustee.
 -- | Non-trustees get an unsigned request (signature = Nothing).
 signPackageSetIfTrustee
-  :: forall r
-   . PackageSetOperation
+  :: forall s
+   . Has (GitHub & Log) s
+  => { username :: String, privateKey :: String }
+  -> PackageSetOperation
   -> Operation.PackageSetUpdateData
-  -> Run (GITHUB + PACCHETTIBOTTI_ENV + GITHUB_EVENT_ENV + LOG + EXCEPT String + r) Operation.PackageSetUpdateRequest
-signPackageSetIfTrustee packageSetOp payload = do
+  -> Eff s String Operation.PackageSetUpdateRequest
+signPackageSetIfTrustee { username, privateKey } packageSetOp payload = do
   let rawPayload = JSON.print $ CJ.encode Operation.packageSetUpdateCodec payload
-  GitHub.listTeamMembers API.packagingTeam >>= case _ of
+  Eff.attempt (GitHub.listTeamMembers API.packagingTeam) >>= case _ of
     Left githubError -> do
       Log.warn $ Array.fold
         [ "Unable to fetch members of packaging team, not signing package set request: "
@@ -476,12 +473,10 @@ signPackageSetIfTrustee packageSetOp payload = do
         ]
       pure { payload: packageSetOp, rawPayload, signature: Nothing }
     Right members -> do
-      { username } <- Env.askGitHubEvent
       if Array.elem username members then do
         Log.info "Package set update submitted by a registry trustee, signing with pacchettibotti keys."
-        { privateKey } <- Env.askPacchettiBotti
         signature <- case Auth.signPayload { privateKey, rawPayload } of
-          Left _ -> Except.throw "Error signing package set update. cc: @purescript/packaging"
+          Left _ -> Eff.fail "Error signing package set update. cc: @purescript/packaging"
           Right sig -> pure sig
         pure { payload: packageSetOp, rawPayload, signature: Just signature }
       else do
