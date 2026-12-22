@@ -11,7 +11,6 @@ module Registry.App.API
   , PursGraphCache(..)
   , authenticated
   , copyPackageSourceFiles
-  , findAllCompilers
   , formatPursuitResolutions
   , getPacchettiBotti
   , packageSetUpdate
@@ -30,7 +29,6 @@ import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Codec.JSON as CJ
-import Data.Codec.JSON.Common as CJ.Common
 import Data.Codec.JSON.Record as CJ.Record
 import Data.Foldable (traverse_)
 import Data.FoldableWithIndex (foldMapWithIndex)
@@ -106,7 +104,7 @@ import Registry.PursGraph (ModuleName(..))
 import Registry.PursGraph as PursGraph
 import Registry.Range as Range
 import Registry.Sha256 as Sha256
-import Registry.Solver (CompilerIndex, SolverErrors)
+import Registry.Solver (CompilerIndex)
 import Registry.Solver as Solver
 import Registry.Version as Version
 
@@ -862,12 +860,13 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
       let
         depsPlaceholder = "$DEPS"
         srcPlaceholder = "$SRC"
-        normalizePaths =
-          String.replaceAll (String.Pattern installedResolutions) (String.Replacement depsPlaceholder)
-            >>> String.replaceAll (String.Pattern downloadedPackage) (String.Replacement srcPlaceholder)
-        denormalizePaths =
-          String.replaceAll (String.Pattern depsPlaceholder) (String.Replacement installedResolutions)
-            >>> String.replaceAll (String.Pattern srcPlaceholder) (String.Replacement downloadedPackage)
+        normalize node = node
+          { path = case String.stripPrefix (String.Pattern installedResolutions) node.path of
+              Just relative -> depsPlaceholder <> relative
+              Nothing -> case String.stripPrefix (String.Pattern downloadedPackage) node.path of
+                Just relative -> srcPlaceholder <> relative
+                Nothing -> node.path
+          }
 
       -- In this step we run 'purs graph' to get a graph of the package source
       -- and installed dependencies and use that to determine if the manifest
@@ -877,14 +876,17 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
       pursGraphResult <- Cache.get graphs graphKey >>= case _ of
         Just cached -> do
           Log.debug "Using cached purs graph result"
-          pure $ map denormalizePaths cached
+          pure $ Right cached
         Nothing -> do
           Log.debug "No cached purs graph, running purs graph..."
           result <- Iris.fromAff (Purs.callCompiler { command: pursGraphCmd, version: Just pursGraphCompiler, cwd: Nothing })
-          case result of
-            Right graph -> Cache.put graphs graphKey (Right (normalizePaths graph))
-            Left _ -> pure unit
-          pure result
+          for result \output -> do
+            case parseJson PursGraph.pursGraphCodec output of
+              Left err -> Eff.fail $ "Failed to decode purs graph output: " <> CJ.DecodeError.print err
+              Right raw -> do
+                let graph = map normalize raw
+                Cache.put graphs graphKey graph
+                pure graph
 
       case pursGraphResult of
         Left err -> case err of
@@ -901,33 +903,28 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
         -- they could technically violate Registry rules around missing and
         -- unused dependencies. This only affects old packages and we know
         -- they compile, so we've decided it's an acceptable exception.
-        Right output -> case JSON.parse output of
-          Left parseErr -> Eff.fail $ "Failed to parse purs graph output as JSON while finding unused dependencies: " <> parseErr
-          Right json -> case CJ.decode PursGraph.pursGraphCodec json of
-            Left decodeErr -> Eff.fail $ "Failed to decode JSON from purs graph output while finding unused dependencies: " <> CJ.DecodeError.print decodeErr
-            Right graph -> do
-              Log.debug "Got a valid graph of source and dependencies."
-              let
-                pathParser path = map _.name $ case String.stripPrefix (String.Pattern installedResolutions) path of
-                  Just trimmed -> parseModulePath trimmed
-                  Nothing -> case String.stripPrefix (String.Pattern downloadedPackage) path of
-                    Just _ -> Right { name: receivedManifest.name, version: receivedManifest.version }
-                    Nothing -> Left $ "Failed to parse module path " <> path <> " because it is not in the package source or installed dependencies."
+        Right graph -> do
+          let
+            pathParser path = map _.name $ case String.stripPrefix (String.Pattern depsPlaceholder) path of
+              Just trimmed -> parseModulePath trimmed
+              Nothing -> case String.stripPrefix (String.Pattern srcPlaceholder) path of
+                Just _ -> Right { name: receivedManifest.name, version: receivedManifest.version }
+                Nothing -> Left $ "Failed to parse module path " <> path <> " because it is not in the package source or installed dependencies."
 
-              case Operation.Validation.noTransitiveOrMissingDeps (Manifest receivedManifest) graph pathParser of
-                -- Association failures should always throw
-                Left (Left assocErrors) ->
-                  Eff.fail $ Array.fold
-                    [ "Failed to validate unused / missing dependencies because modules could not be associated with package names:"
-                    , flip NonEmptyArray.foldMap1 assocErrors \{ error, module: ModuleName moduleName, path } ->
-                        "\n  - " <> moduleName <> " (" <> path <> "): " <> error
-                    ]
+          case Operation.Validation.noTransitiveOrMissingDeps (Manifest receivedManifest) graph pathParser of
+            -- Association failures should always throw
+            Left (Left assocErrors) ->
+              Eff.fail $ Array.fold
+                [ "Failed to validate unused / missing dependencies because modules could not be associated with package names:"
+                , flip NonEmptyArray.foldMap1 assocErrors \{ error, module: ModuleName moduleName, path } ->
+                    "\n  - " <> moduleName <> " (" <> path <> "): " <> error
+                ]
 
-                Left (Right depError) ->
-                  Eff.fail $ "Failed to validate unused / missing dependencies: " <> Operation.Validation.printValidateDepsError depError
+            Left (Right depError) ->
+              Eff.fail $ "Failed to validate unused / missing dependencies: " <> Operation.Validation.printValidateDepsError depError
 
-                Right _ ->
-                  pure unit
+            Right _ ->
+              pure unit
 
       -- Now that we've verified the package we can write the manifest to the
       -- source directory. We always write this so the tarball contains purs.json.
@@ -955,13 +952,11 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
         , "\n```"
         ]
 
-      -- Check compiler cache before compiling - if we have a cached successful
-      -- compilation with the same manifest/resolutions/compiler, skip compilation.
       let manifest = Manifest receivedManifest
       CompilerCache compilations <- Eff.service @CompilerCache
       key <- Compilation <$> buildKey packageSource manifest validatedResolutions compiler
       Cache.get compilations key >>= case _ of
-        Just { result: Right _ } -> do
+        Just _ -> do
           Log.debug "Using cached successful compilation, skipping compilation step"
         _ -> do
           compilationResult <- Purs.compile
@@ -976,9 +971,7 @@ publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
               let error = MatrixBuilder.printCompilerFailure compiler compileFailure
               Eff.fail $ "Publishing failed due to a compiler error:\n\n" <> error
             Right _ -> do
-              -- Cache the successful compilation so findAllCompilers can reuse it
-              Cache.put compilations key { target: compiler, result: Right unit }
-              pure unit
+              Cache.put compilations key unit
 
       Log.notice "Package source is verified! Packaging tarball and uploading to the storage backend..."
       let tarballName = packageDirname <> ".tar.gz"
@@ -1094,66 +1087,6 @@ validateResolutions manifest resolutions = do
       , missingPackagesError
       , incorrectVersionsError
       ]
-
-type FindAllCompilersResult =
-  { failed :: Map Version (Either SolverErrors CompilerFailure)
-  , succeeded :: Set Version
-  }
-
--- | Find all compilers that can compile the package source code and installed
--- | resolutions from the given array of compilers.
-findAllCompilers
-  :: forall s
-   . Has (RegistryRead & Download & CompilerCache & Log) s
-  => { source :: FilePath, manifest :: Manifest, compilers :: NonEmptyArray Version }
-  -> Eff s String FindAllCompilersResult
-findAllCompilers { source, manifest, compilers } = do
-  CompilerCache compilations <- Eff.service @CompilerCache
-  { compilerIndex } <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot
-  checkedCompilers <- for compilers \target -> do
-    Log.debug $ "Trying compiler " <> Version.print target
-    case Solver.solveWithCompiler (Range.exact target) compilerIndex (un Manifest manifest).dependencies of
-      Left solverErrors -> do
-        Log.info $ "Failed to solve with compiler " <> Version.print target
-        pure $ Left $ Tuple target (Left solverErrors)
-      Right (Tuple compiler resolutions) -> do
-        Log.debug $ "Solved with compiler " <> Version.print target <> " and got resolutions:\n" <> printJson (Internal.Codec.packageMap Version.codec) resolutions
-        when (compiler /= target) do
-          Eff.fail $ Array.fold
-            [ "Produced a compiler-derived build plan that selects a compiler ("
-            , Version.print compiler
-            , ") that differs from the target compiler ("
-            , Version.print target
-            , ")."
-            ]
-        key <- Compilation <$> buildKey source manifest resolutions target
-        Cache.get compilations key >>= case _ of
-          Nothing -> do
-            Log.debug $ "No cached compilation, compiling with compiler " <> Version.print target
-            result <- Temp.withTempDir \workdir -> do
-              let installed = Path.concat [ workdir, ".registry" ]
-              Iris.fromAff $ FS.Extra.ensureDirectory installed
-              buildPlanForCompiler <- MatrixBuilder.resolutionsToBuildPlan resolutions
-              MatrixBuilder.installBuildPlan buildPlanForCompiler installed
-              Purs.compile
-                { globs: [ Path.concat [ source, "src/**/*.purs" ], Path.concat [ installed, "*/src/**/*.purs" ] ]
-                , profile: Purs.PackageBuild
-                , version: Just target
-                , cwd: Just workdir
-                }
-            case result of
-              Left err -> do
-                Log.info $ "Compilation failed with compiler " <> Version.print target <> ":\n" <> MatrixBuilder.printCompilerFailure target err
-              Right _ -> do
-                Log.debug $ "Compilation succeeded with compiler " <> Version.print target
-            Cache.put compilations key { target, result: map (const unit) result }
-
-            pure $ bimap (Tuple target <<< Right) (const target) result
-          Just { result } ->
-            pure $ bimap (Tuple target <<< Right) (const target) result
-
-  let results = partitionEithers $ NonEmptyArray.toArray checkedCompilers
-  pure { failed: Map.fromFoldable results.fail, succeeded: Set.fromFoldable results.success }
 
 -- | Parse the name and version from a path to a module installed in the standard
 -- | form: '<package-name>-<x.y.z>...'
@@ -1362,28 +1295,23 @@ getPacchettiBotti publicKey = Owner
 packagingTeam :: Team
 packagingTeam = { org: "purescript", team: "packaging" }
 
-type CompilationResult = { target :: Version, result :: Either CompilerFailure Unit }
-
 newtype Compilation = Compilation String
-newtype CompilerCache = CompilerCache (Cache Compilation CompilationResult)
+newtype CompilerCache = CompilerCache (Cache Compilation Unit)
 
-instance CacheKey Compilation CompilationResult where
+instance CacheKey Compilation Unit where
   keyId (Compilation key) = "Compilation__" <> key
 
-instance FsEncodable Compilation CompilationResult where
-  encoding _ = Cache.json $ CJ.named "FindAllCompilersResult" $ CJ.Record.object
-    { target: Version.codec
-    , result: CJ.Common.either Purs.compilerFailureCodec CJ.null
-    }
+instance FsEncodable Compilation Unit where
+  encoding _ = Cache.json CJ.null
 
 newtype PursGraph = PursGraph String
-newtype PursGraphCache = PursGraphCache (Cache PursGraph (Either CompilerFailure String))
+newtype PursGraphCache = PursGraphCache (Cache PursGraph PursGraph.PursGraph)
 
-instance CacheKey PursGraph (Either CompilerFailure String) where
+instance CacheKey PursGraph PursGraph.PursGraph where
   keyId (PursGraph key) = "PursGraph__" <> key
 
-instance FsEncodable PursGraph (Either CompilerFailure String) where
-  encoding _ = Cache.json $ CJ.Common.either Purs.compilerFailureCodec CJ.string
+instance FsEncodable PursGraph PursGraph.PursGraph where
+  encoding _ = Cache.json PursGraph.pursGraphCodec
 
 -- Graph reads the checkout, while compilation reads the filtered package.
 -- Fingerprint each tree separately, including FFI files and relative paths.

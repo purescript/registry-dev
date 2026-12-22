@@ -13,7 +13,6 @@ module Registry.Foreign.Octokit
   , GitHubToken(..)
   , IssueNumber(..)
   , Octokit
-  , RateLimit
   , Request
   , Tag
   , Team
@@ -23,7 +22,6 @@ module Registry.Foreign.Octokit
   , createCommentRequest
   , decodeBase64Content
   , getCommitDateRequest
-  , getContentRequest
   , getRefCommitRequest
   , listCommitsSinceRequest
   , listTagsRequest
@@ -32,14 +30,12 @@ module Registry.Foreign.Octokit
   , newOctokit
   , printGitHubError
   , printGitHubRoute
-  , rateLimitRequest
   , requestPage
   ) where
 
 import Prelude
 
 import Codec.JSON.DecodeError as CJ.DecodeError
-import Control.Monad.Except (except)
 import Control.Promise (Promise)
 import Control.Promise as Promise
 import Data.Array as Array
@@ -48,16 +44,13 @@ import Data.Codec as Codec
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Record as CJ.Record
 import Data.DateTime (DateTime)
-import Data.DateTime.Instant (Instant)
-import Data.DateTime.Instant as Instant
 import Data.Either (Either(..))
 import Data.HTTP.Method (Method(..))
 import Data.Int as Int
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe)
 import Data.Maybe as Maybe
-import Data.Newtype (class Newtype, unwrap)
+import Data.Newtype (class Newtype)
 import Data.Profunctor as Profunctor
 import Data.String as String
 import Data.String.Base64 as Base64
@@ -72,7 +65,6 @@ import JSON (JSON)
 import JSON as JSON
 import JSON.Object as JSON.Object
 import JSON.Path as JSON.Path
-import Node.Path (FilePath)
 import Registry.Foreign.Abort as Abort
 import Registry.Internal.Codec as Internal.Codec
 
@@ -164,35 +156,6 @@ listCommitsSinceRequest { address, since } =
   , codec: CJ.array $ CJ.named "CommitSha" $ CJ.Record.object { sha: CJ.string }
   }
 
--- | Fetch a specific file  from the provided repository at the given ref and
--- | filepath. Filepaths should lead to a single file from the root of the repo.
--- | https://github.com/octokit/plugin-rest-endpoint-methods.js/blob/v5.16.0/docs/repos/getContent.md
-getContentRequest :: { address :: Address, ref :: String, path :: FilePath } -> Request Base64Content
-getContentRequest { address, ref, path } =
-  { route: GitHubRoute GET [ "repos", address.owner, address.repo, "contents", path ] (Map.singleton "ref" ref)
-  , headers: Object.empty
-  , args: noArgs
-  , paginate: false
-  , codec: Profunctor.dimap toJsonRep fromJsonRep $ CJ.named "Content" $ CJ.Record.object
-      { data: CJ.Record.object
-          { type: value "file"
-          , encoding: value "base64"
-          , content: CJ.string
-          }
-      }
-  }
-  where
-  value :: String -> CJ.Codec String
-  value expected = Codec.codec'
-    ( \json -> except $ CJ.decode CJ.string json >>= \decoded -> case decoded == expected of
-        true -> pure expected
-        false -> Left (CJ.DecodeError.basic $ "Unexpected JSON value (expecting '" <> expected <> "'): " <> JSON.print json)
-    )
-    (\_ -> CJ.encode CJ.string expected)
-
-  toJsonRep (Base64Content str) = { data: { type: "file", encoding: "base64", content: str } }
-  fromJsonRep { data: { content } } = Base64Content content
-
 -- | Fetch the commit SHA for a given ref on a GitHub repository
 -- | https://github.com/octokit/plugin-rest-endpoint-methods.js/blob/v5.16.0/docs/git/getRef.md
 getRefCommitRequest :: { address :: Address, ref :: String } -> Request String
@@ -243,38 +206,6 @@ closeIssueRequest { address, issue: IssueNumber issue } =
   , paginate: false
   , codec: Codec.codec' (\_ -> pure unit) (CJ.encode CJ.null)
   }
-
-type RateLimit =
-  { limit :: Int
-  , remaining :: Int
-  , resetTime :: Maybe Instant
-  }
-
-rateLimitRequest :: Request RateLimit
-rateLimitRequest =
-  { route: GitHubRoute GET [ "rate_limit" ] Map.empty
-  , headers: Object.empty
-  , args: noArgs
-  , paginate: false
-  , codec: Profunctor.dimap toJsonRep fromJsonRep $ CJ.named "RateLimit" $ CJ.Record.object
-      { data: CJ.Record.object
-          { resources: CJ.Record.object
-              { core: CJ.Record.object
-                  { limit: CJ.int
-                  , remaining: CJ.int
-                  , reset: CJ.number
-                  }
-              }
-          }
-      }
-  }
-  where
-  toJsonRep { limit, remaining, resetTime } = do
-    let reset = Maybe.fromMaybe (-9999.0) ((unwrap <<< Instant.unInstant) <$> resetTime)
-    { data: { resources: { core: { limit, remaining, reset } } } }
-
-  fromJsonRep { data: { resources: { core: { limit, remaining, reset } } } } =
-    { limit, remaining, resetTime: Instant.instant $ Aff.Milliseconds $ reset * 1000.0 }
 
 -- | A route for the GitHub API, ie. "GET /repos/purescript/registry/tags".
 -- | Meant for internal use.

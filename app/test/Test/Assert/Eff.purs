@@ -119,7 +119,6 @@ emptyRegistryRead = RegistryRead
   , readMetadata: \_ -> Eff.fail "Unexpected readMetadata"
   , readAllMetadata: Eff.fail "Unexpected readAllMetadata"
   , readLatestPackageSet: Eff.fail "Unexpected readLatestPackageSet"
-  , readAllPackageSets: Eff.fail "Unexpected readAllPackageSets"
   }
 
 emptyStorage :: Storage

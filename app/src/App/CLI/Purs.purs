@@ -4,7 +4,6 @@ import Registry.App.Prelude
 
 import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
-import Data.Codec as Codec
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Common as CJ.Common
 import Data.Codec.JSON.Record as CJ.Record
@@ -40,21 +39,6 @@ data CompilerFailure
 
 derive instance Eq CompilerFailure
 derive instance Ord CompilerFailure
-
-compilerFailureCodec :: CJ.Codec CompilerFailure
-compilerFailureCodec = Codec.codec' decode encode
-  where
-  decode :: JSON -> Except CJ.DecodeError CompilerFailure
-  decode json = except do
-    map CompilationError (CJ.decode (CJ.array compilerErrorCodec) json)
-      <|> map UnknownError (CJ.decode CJ.string json)
-      <|> map (const MissingCompiler) (CJ.decode CJ.null json)
-
-  encode :: CompilerFailure -> JSON
-  encode = case _ of
-    CompilationError errors -> CJ.encode (CJ.array compilerErrorCodec) errors
-    UnknownError message -> CJ.encode CJ.string message
-    MissingCompiler -> CJ.encode CJ.null unit
 
 type CompilerError =
   { position :: SourcePosition

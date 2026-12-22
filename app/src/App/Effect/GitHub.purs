@@ -6,8 +6,6 @@ module Registry.App.Effect.GitHub
   , newCacheRef
   , live
   , getCommitDate
-  , getContent
-  , getJsonFile
   , getRefCommit
   , listCommitsSince
   , listTags
@@ -16,7 +14,6 @@ module Registry.App.Effect.GitHub
 
 import Registry.App.Prelude hiding (Location(..))
 
-import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Record as CJ.Record
@@ -26,7 +23,6 @@ import Data.Time.Duration as Duration
 import Iris.Effect (class Has, None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
-import JSON as JSON
 import Registry.App.Effect.Cache (class CacheKey, class FsEncodable, Cache)
 import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Log (Log)
@@ -34,7 +30,6 @@ import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
 import Registry.App.Iris.Retry as Retry
 import Registry.App.Legacy.Types (RawVersion(..))
-import Registry.Foreign.JsonRepair as JsonRepair
 import Registry.Foreign.Octokit (Address, GitHubError(..), GitHubRoute(..), Octokit, Request, Tag, Team)
 import Registry.Foreign.Octokit as Octokit
 import Registry.Internal.Codec as Internal.Codec
@@ -43,7 +38,6 @@ newtype GitHub = GitHub
   { listTags :: Address -> Eff None GitHubError (Array Tag)
   , listCommitsSince :: Address -> DateTime -> Eff None GitHubError (Array String)
   , listTeamMembers :: Team -> Eff None GitHubError (Array String)
-  , getContent :: Address -> RawVersion -> FilePath -> Eff None GitHubError String
   , getRefCommit :: Address -> RawVersion -> Eff None GitHubError String
   , getCommitDate :: Address -> String -> Eff None GitHubError DateTime
   }
@@ -60,18 +54,6 @@ listCommitsSince address since = Eff.call \(GitHub ops) -> ops.listCommitsSince 
 -- | the request has read rights for the given organization and team.
 listTeamMembers :: forall s. Has GitHub s => Team -> Eff s GitHubError (Array String)
 listTeamMembers team = Eff.call \(GitHub ops) -> ops.listTeamMembers team
-
--- | Read the content of a file in the provided repo.
-getContent :: forall s. Has GitHub s => Address -> RawVersion -> FilePath -> Eff s GitHubError String
-getContent address ref path = Eff.call \(GitHub ops) -> ops.getContent address ref path
-
--- | Read the content of a JSON file in the provided repo, decoding its contents.
-getJsonFile :: forall s a. Has GitHub s => Address -> RawVersion -> CJ.Codec a -> FilePath -> Eff s GitHubError a
-getJsonFile address ref codec path = do
-  content <- getContent address ref path
-  case JSON.parse (JsonRepair.tryRepair content) of
-    Left jsonError -> Eff.fail $ DecodeError $ "Not Json: " <> jsonError
-    Right json -> either (Eff.fail <<< DecodeError <<< CJ.DecodeError.print) pure (CJ.decode codec json)
 
 -- | Get the commit SHA associated with a ref on the provided repo.
 getRefCommit :: forall s. Has GitHub s => Address -> RawVersion -> Eff s GitHubError String
@@ -119,14 +101,6 @@ live env@{ ref: CacheRef memory } = do
     , listTeamMembers: \team -> Eff.provide services do
         Log.debug $ "Listing members of team " <> team.org <> "/" <> team.team
         map _.login <$> list env (Octokit.listTeamMembersRequest team)
-    , getContent: \address (RawVersion ref) path -> Eff.provide services do
-        Log.debug $ "Fetching content from " <> address.owner <> "/" <> address.repo <> " at ref " <> ref <> " at path " <> path
-        result <- cached cache env.githubApiUrl (get env) (Octokit.getContentRequest { address, ref, path })
-        case Octokit.decodeBase64Content result of
-          Left base64Error -> do
-            Log.debug $ "Failed to decode base64-encoded file: " <> base64Error
-            Eff.fail $ DecodeError base64Error
-          Right decoded -> pure decoded
     , getRefCommit: \address (RawVersion ref) -> Eff.provide services do
         Log.debug $ "Fetching commit associated with ref " <> ref <> " on repository " <> address.owner <> "/" <> address.repo
         cached cache env.githubApiUrl (get env) (Octokit.getRefCommitRequest { address, ref })

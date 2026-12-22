@@ -7,7 +7,6 @@ module Registry.App.Effect.Registry
   , readMetadata
   , readAllMetadata
   , readLatestPackageSet
-  , readAllPackageSets
   , writeManifest
   , deleteManifest
   , writeMetadata
@@ -90,7 +89,6 @@ newtype RegistryRead = RegistryRead
   , readMetadata :: PackageName -> Eff None String (Maybe Metadata)
   , readAllMetadata :: Eff None String (Map PackageName Metadata)
   , readLatestPackageSet :: Eff None String (Maybe PackageSet)
-  , readAllPackageSets :: Eff None String (Map Version PackageSet)
   }
 
 newtype RegistryWrite = RegistryWrite
@@ -136,10 +134,6 @@ readLatestPackageSet = Eff.call \(RegistryRead ops) -> ops.readLatestPackageSet
 -- | Write a package set to the registry
 writePackageSet :: forall s. Has RegistryWrite s => PackageSet -> String -> Eff s String Unit
 writePackageSet set message = Eff.call \(RegistryWrite ops) -> ops.writePackageSet set message
-
--- | Read all package sets from the registry
-readAllPackageSets :: forall s. Has RegistryRead s => Eff s String (Map Version PackageSet)
-readAllPackageSets = Eff.call \(RegistryRead ops) -> ops.readAllPackageSets
 
 -- | Mirror a package set to the legacy package-sets repo
 mirrorPackageSet :: forall s. Has RegistryWrite s => PackageSet -> Eff s String Unit
@@ -317,7 +311,6 @@ liveRead env = do
     , readMetadata: \name -> Eff.provide services (loadMetadata name)
     , readAllMetadata: Eff.provide services loadAllMetadata
     , readLatestPackageSet: Eff.provide services loadLatestPackageSet
-    , readAllPackageSets: Eff.provide services loadAllPackageSets
     }
   where
   CacheRef cache = env.cacheRef
@@ -444,26 +437,6 @@ liveRead env = do
           Right set -> do
             Log.debug $ "Successfully read package set " <> printed
             pure $ Just set
-
-  loadAllPackageSets = do
-    _ <- pullRegistry env "package sets"
-    let dir = repoPath env RegistryRepo
-    let packageSetsDir = Path.concat [ dir, Constants.packageSetsDirectory ]
-    Log.info $ "Reading all package sets from directory " <> packageSetsDir
-    versions <- listPackageSetVersions packageSetsDir
-    decoded <- for versions \version -> do
-      let printed = Version.print version
-      let path = Path.concat [ packageSetsDir, printed <> ".json" ]
-      map (bimap (Tuple version) (Tuple version)) $ Iris.fromAff (readJsonFile PackageSet.codec path)
-    let results = partitionEithers decoded
-    case results.fail of
-      [] -> do
-        Log.debug "Successfully read all package sets."
-        pure $ Map.fromFoldable results.success
-      xs -> do
-        let format (Tuple v err) = "\n  - " <> Version.print v <> ": " <> err
-        Log.warn $ "Some package sets could not be read and were skipped: " <> Array.foldMap format xs
-        pure $ Map.fromFoldable results.success
 
 -- | Write resources to disk and optionally commit and push to the upstream.
 liveWrite :: forall s e. Has (RegistryRead & GitHub & Log) s => RegistryEnv -> Eff s e RegistryWrite

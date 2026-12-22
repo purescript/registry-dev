@@ -32,7 +32,6 @@ main = runSpecAndExitProcess [ consoleReporter ] $ Spec.describe "PackageSetUpda
     release version = Tuple version [ "0.15.10" ]
     reads =
       { readLatestPackageSet: pure (Just packageSet)
-      , readAllPackageSets: Eff.fail "unexpected package sets read"
       , readMetadata: \_ -> Eff.fail "unexpected single metadata read"
       , readManifest: \_ _ -> Eff.fail "unexpected single manifest read"
       , readAllMetadata: pure $ Map.fromFoldable

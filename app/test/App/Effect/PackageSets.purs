@@ -8,8 +8,10 @@ import Effect.Aff as Aff
 import Iris.Effect.Eff as Eff
 import Iris.Effect.Environment ((&))
 import Iris.Effect.Environment as Environment
+import Node.FS.Aff as FS.Aff
 import Node.FS.Sync as FS.Sync
 import Node.Path as Path
+import Registry.App.CLI.Tar as Tar
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.PackageSets (Change(..))
 import Registry.App.Effect.PackageSets as PackageSets
@@ -50,6 +52,47 @@ spec = do
           liftEffect (FS.Sync.exists output) >>= (_ `Assert.shouldEqual` not hasBackup)
           liftEffect (FS.Sync.exists backup) >>= (_ `Assert.shouldEqual` false)
 
+    Spec.it "Rolls back a broken update before trying the next change" $ Aff.bracket Tmp.mkTmpDir FS.Extra.remove \tmp -> do
+      let
+        equality = Utils.unsafePackageName "type-equality"
+        coerce = Utils.unsafePackageName "unsafe-coerce"
+        previous = Utils.unsafeVersion "4.0.1"
+        broken = Utils.unsafeVersion "4.0.2"
+        removable = Utils.unsafeVersion "6.0.0"
+        oldSet = (un PackageSet packageSet) { packages = Map.fromFoldable [ Tuple equality previous, Tuple coerce removable ] }
+        failed = Map.singleton equality (Update broken)
+        succeeded = Map.singleton coerce Remove
+        index = unsafeFromRight $ ManifestIndex.fromSet ManifestIndex.IgnoreRanges $ Set.fromFoldable
+          [ mkManifest equality previous [], mkManifest equality broken [], mkManifest coerce removable [] ]
+        metadata = Map.fromFoldable
+          [ Utils.unsafeMetadata "type-equality" [ Tuple "4.0.1" [ "0.15.2" ], Tuple "4.0.2" [ "0.15.2" ] ]
+          , Utils.unsafeMetadata "unsafe-coerce" [ Tuple "6.0.0" [ "0.15.2" ] ]
+          ]
+        RegistryRead ops = Test.Eff.emptyRegistryRead
+        registry = RegistryRead ops { readAllManifests = pure index, readMetadata = \name -> pure $ Map.lookup name metadata }
+        dirtyOutput = Path.concat [ tmp, "output", "partial-build" ]
+        download = Storage.Download \_ version path _ -> do
+          let source = if version == broken then tmp else Path.concat [ "app", "fixtures", "registry-storage" ]
+          when (version == broken) $ Iris.fromAff $ FS.Aff.writeTextFile UTF8 dirtyOutput "incomplete"
+          Iris.fromAff $ FS.Aff.copyFile (Path.concat [ source, Path.basename path ]) path
+      FS.Extra.ensureDirectory (Path.concat [ tmp, "type-equality-4.0.2", "src" ])
+      FS.Aff.writeTextFile UTF8 (Path.concat [ tmp, "type-equality-4.0.2", "src", "Broken.purs" ]) "module Broken where\nbroken = missing\n"
+      Test.Eff.runBaseEffects $ Tar.create { cwd: tmp, folderName: "type-equality-4.0.2" }
+      result <- Iris.toAff do
+        service <- Eff.provide (registry & download & (mempty :: Log)) $ PackageSets.live tmp
+        Eff.provide (Environment.singleton service) $ PackageSets.upgradeSequential (PackageSet oldSet) oldSet.compiler (Map.union failed succeeded)
+      case result of
+        Right (Just upgrade) -> do
+          upgrade.failed `Assert.shouldEqual` failed
+          upgrade.succeeded `Assert.shouldEqual` succeeded
+          (un PackageSet upgrade.result).packages `Assert.shouldEqual` Map.singleton equality previous
+          (un PackageSet upgrade.result).version `Assert.shouldEqual` Version.bumpMajor oldSet.version
+        Left err -> Assert.fail err
+        Right Nothing -> Assert.fail "Expected the independent removal to succeed."
+      FS.Aff.readdir (Path.concat [ tmp, "packages" ]) >>= (_ `Assert.shouldEqual` [ "type-equality@4.0.1" ])
+      liftEffect (FS.Sync.exists dirtyOutput) >>= (_ `Assert.shouldEqual` false)
+      liftEffect (FS.Sync.exists (Path.concat [ tmp, "output-backup" ])) >>= (_ `Assert.shouldEqual` false)
+
   Spec.it "Falls back to sequential upgrades only for a rejected atomic batch" do
     let
       changes = Map.singleton (fst assert) Remove
@@ -67,6 +110,54 @@ spec = do
     rejected `Assert.shouldEqual` Right Nothing
     failed <- run (Eff.fail "missing compiler")
     failed `Assert.shouldEqual` Left "missing compiler"
+
+  Spec.describe "validatePackageSetCandidates" do
+    let
+      a = Utils.unsafePackageName "a"
+      b = Utils.unsafePackageName "b"
+      c = Utils.unsafePackageName "c"
+      d = Utils.unsafePackageName "d"
+      v1 = Utils.unsafeVersion "1.0.0"
+      v2 = Utils.unsafeVersion "2.0.0"
+      index = unsafeFromRight $ ManifestIndex.fromSet ManifestIndex.IgnoreRanges $ Set.fromFoldable
+        [ mkManifest a v1 [ b ]
+        , mkManifest a v2 []
+        , mkManifest b v1 [ c ]
+        , mkManifest c v1 []
+        , mkManifest c v2 [ d ]
+        , mkManifest d v1 []
+        ]
+      validate packages = PackageSets.validatePackageSetCandidates index (PackageSet (un PackageSet packageSet) { packages = packages })
+      chain = Map.fromFoldable [ Tuple a v1, Tuple b v1, Tuple c v1 ]
+
+    Spec.it "Rejects additions that sort before their missing dependency, keeping unrelated candidates" do
+      let result = validate Map.empty (map Just (Map.insert d v1 (Map.insert c (Version.bumpPatch v1) chain)))
+      result.accepted `Assert.shouldEqual` Map.singleton d (Just v1)
+      result.rejected `Assert.shouldEqual` Map.fromFoldable
+        [ Tuple a { value: Just v1, reason: "Missing dependencies (b)" }
+        , Tuple b { value: Just v1, reason: "Missing dependencies (c)" }
+        , Tuple c { value: Just (Version.bumpPatch v1), reason: "No manifest entry exists in the registry index." }
+        ]
+
+    Spec.it "Keeps an existing dependency available when its proposed upgrade is rejected" do
+      let
+        packages = Map.fromFoldable [ Tuple c v1, Tuple d v1 ]
+        changes = Map.insert d Nothing (map Just (Map.insert c v2 chain))
+        result = validate packages changes
+      result.accepted `Assert.shouldEqual` Map.delete c changes
+      result.rejected `Assert.shouldEqual` Map.singleton c { value: Just v2, reason: "Missing dependencies (d)" }
+
+    Spec.it "A blocked removal also blocks removing its dependencies" do
+      let result = validate chain (Map.fromFoldable [ Tuple b Nothing, Tuple c Nothing ])
+      result.accepted `Assert.shouldEqual` Map.empty
+      result.rejected `Assert.shouldEqual` Map.fromFoldable
+        [ Tuple b { value: Nothing, reason: "Has dependents that aren't also being removed (a@1.0.0)" }
+        , Tuple c { value: Nothing, reason: "Has dependents that aren't also being removed (b@1.0.0)" }
+        ]
+
+    Spec.it "Allows a chain of removals when an accepted update drops the dependency" do
+      let changes = Map.fromFoldable [ Tuple a (Just v2), Tuple b Nothing, Tuple c Nothing ]
+      validate chain changes `Assert.shouldEqual` { accepted: changes, rejected: Map.empty }
 
   Spec.it "Reports package set changelog correctly" do
     let

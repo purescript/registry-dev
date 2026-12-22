@@ -8,14 +8,13 @@ import Registry.App.Prelude
 import Data.Array as Array
 import Data.DateTime as DateTime
 import Data.Filterable as Filterable
-import Data.Foldable (foldl)
+import Data.Foldable (foldM)
 import Data.FoldableWithIndex (traverseWithIndex_)
 import Data.Map as Map
 import Data.Monoid as Monoid
 import Data.Set as Set
 import Data.String as String
 import Data.Tuple (uncurry)
-import Effect.Ref as Ref
 import Iris.Effect (class Has, type (&), None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
@@ -118,13 +117,9 @@ live workdir = do
       Right _ -> pure unit
 
     attemptChanges compiler oldSet changes >>= case _ of
-      Left compilerError -> case compilerError of
-        MissingCompiler -> Eff.fail $ printMissingCompiler compiler
-        UnknownError error -> Eff.fail $ printUnknownError error
-        CompilationError errors -> do
-          let printed = printCompilationError errors
-          Log.warn printed
-          pure (Left printed)
+      Left error -> do
+        Log.warn error
+        pure (Left error)
       Right pending -> do
         newSet <- updatePackageSetMetadata compiler { previous: oldSet, pending } changes
         validatePackageSet newSet
@@ -135,50 +130,27 @@ live workdir = do
     Log.info $ "Performing sequential upgrade of package set " <> Version.print (un PackageSet oldSet).version
     index <- Registry.readAllManifests
 
-    let sortedBatch = orderChanges index packages changes
-
-    failRef <- Eff.liftEffect $ Ref.new Map.empty
-    successRef <- Eff.liftEffect $ Ref.new Map.empty
-    packageSetRef <- Eff.liftEffect $ Ref.new oldSet
-
-    for_ sortedBatch \(Tuple name change) -> do
-      currentSet <- Eff.liftEffect $ Ref.read packageSetRef
-      attemptPackage compiler currentSet name change >>= case _ of
-        -- If the package could not be processed, then the state of the
-        -- filesystem is rolled back by attemptPackage. We just need to insert
-        -- the package into the failures map.
-        Left compilerError -> do
-          Eff.liftEffect $ Ref.modify_ (Map.insert name change) failRef
+    let initial = { failed: Map.empty, succeeded: Map.empty, pending: oldSet }
+    { failed, succeeded, pending } <- foldM step initial (orderChanges index packages changes)
+    if Map.isEmpty succeeded then pure Nothing
+    else do
+      result <- updatePackageSetMetadata compiler { previous: oldSet, pending } succeeded
+      validatePackageSet result
+      pure $ Just { failed, succeeded, result }
+    where
+    step state (Tuple name change) = do
+      attemptChanges compiler state.pending (Map.singleton name change) >>= case _ of
+        Left error -> do
           Log.warn $ case change of
             Remove -> "Could not remove " <> PackageName.print name
             Update version -> "Could not add or update " <> formatPackageVersion name version
-          case compilerError of
-            MissingCompiler -> Eff.fail $ printMissingCompiler compiler
-            UnknownError error -> Eff.fail $ printUnknownError error
-            CompilationError errors -> Log.info $ printCompilationError errors
-
-        -- If the package could be processed, then the state of the filesystem
-        -- is stepped and we need to record the success of this package and
-        -- step the package set in memory for the next package.
-        Right newSet -> do
-          Log.debug "Writing successful result and new package set to refs."
-          Eff.liftEffect do
-            Ref.modify_ (Map.insert name change) successRef
-            Ref.write newSet packageSetRef
+          Log.info error
+          pure state { failed = Map.insert name change state.failed }
+        Right pending -> do
           Log.info $ case change of
             Remove -> "Removed " <> PackageName.print name
             Update version -> "Added or updated " <> formatPackageVersion name version
-
-    failed <- Eff.liftEffect $ Ref.read failRef
-    succeeded <- Eff.liftEffect $ Ref.read successRef
-    pending <- Eff.liftEffect $ Ref.read packageSetRef
-
-    case Map.size succeeded of
-      0 -> pure $ Nothing
-      _ -> do
-        newSet <- updatePackageSetMetadata compiler { previous: oldSet, pending } succeeded
-        validatePackageSet newSet
-        pure $ Just { failed, succeeded, result: newSet }
+          pure state { succeeded = Map.insert name change state.succeeded, pending = pending }
 
   packagesWorkDir :: FilePath
   packagesWorkDir = Path.concat [ workdir, "packages" ]
@@ -271,7 +243,8 @@ live workdir = do
         compile
       _ -> pure result
 
-  attemptChanges :: Version -> PackageSet -> ChangeSet -> Eff (RegistryRead & Download & Log) String (Either CompilerFailure PackageSet)
+  -- Only a compilation error rejects the changes. Infrastructure failures abort the upgrade.
+  attemptChanges :: Version -> PackageSet -> ChangeSet -> Eff (RegistryRead & Download & Log) String (Either String PackageSet)
   attemptChanges compiler (PackageSet set) changes = do
     Log.debug "Attempting batch of changes..."
     Iris.fromAff $ FS.Extra.copy { from: outputWorkDir, to: backupWorkDir, preserveTimestamps: true }
@@ -279,11 +252,7 @@ live workdir = do
       additions = changes # Map.mapMaybe case _ of
         Remove -> Nothing
         Update version -> Just version
-      oldVersions = Map.fromFoldable do
-        Tuple name _ <- Map.toUnfoldable changes
-        case Map.lookup name set.packages of
-          Nothing -> []
-          Just version -> [ Tuple name version ]
+      oldVersions = Map.intersection set.packages changes
     removePackages oldVersions
     installPackages additions
     compileInstalledPackages compiler >>= case _ of
@@ -294,7 +263,10 @@ live workdir = do
         removePackages additions
         installPackages oldVersions
         Iris.fromAff $ FS.Extra.remove backupWorkDir
-        pure $ Left err
+        case err of
+          MissingCompiler -> Eff.fail $ printMissingCompiler compiler
+          UnknownError error -> Eff.fail $ printUnknownError error
+          CompilationError errors -> pure $ Left (printCompilationError errors)
       Right _ -> do
         Iris.fromAff $ FS.Extra.remove backupWorkDir
         let
@@ -303,38 +275,6 @@ live workdir = do
             Update version -> Map.insert name version existingSet
           newSet = foldlWithIndex foldFn set.packages changes
         pure $ Right $ PackageSet $ set { packages = newSet }
-
-  -- Attempt to add, update, or remove a package in the package set. This
-  -- operation will be rolled back if the addition fails.
-  --
-  -- NOTE: You must have previously built a package set.
-  attemptPackage :: Version -> PackageSet -> PackageName -> Change -> Eff (RegistryRead & Download & Log) String (Either CompilerFailure PackageSet)
-  attemptPackage compiler (PackageSet set) package change = do
-    Iris.fromAff $ FS.Extra.copy { from: outputWorkDir, to: backupWorkDir, preserveTimestamps: true }
-    let maybeOldVersion = Map.lookup package set.packages
-    for_ maybeOldVersion (removePackage package)
-    case change of
-      Remove -> pure unit
-      Update version -> installPackage package version
-    compileInstalledPackages compiler >>= case _ of
-      Left err -> do
-        Log.info $ case change of
-          Remove -> "Failed to build set without " <> PackageName.print package
-          Update version -> "Failed to build set with " <> formatPackageVersion package version
-        Iris.fromAff do
-          FS.Extra.remove outputWorkDir
-          FS.Extra.copy { from: backupWorkDir, to: outputWorkDir, preserveTimestamps: true }
-        case change of
-          Remove -> pure unit
-          Update version -> removePackage package version
-        for_ maybeOldVersion (installPackage package)
-        Iris.fromAff $ FS.Extra.remove backupWorkDir
-        pure $ Left err
-      Right _ -> do
-        Iris.fromAff $ FS.Extra.remove backupWorkDir
-        pure $ Right $ PackageSet $ case change of
-          Remove -> set { packages = Map.delete package set.packages }
-          Update version -> set { packages = Map.insert package version set.packages }
 
 -- | Computes commit mesage for new package set publication.
 -- | Note: The `PackageSet` argument is the old package set.
@@ -498,28 +438,36 @@ validatePackageSetCandidates
   -> Map PackageName (Maybe Version)
   -> ValidatedCandidates
 validatePackageSetCandidates index (PackageSet { packages: previousPackages }) candidates = do
-  let { left: removalCandidates, right: updateCandidates } = Filterable.partitionMap (maybe (Left Nothing) Right) candidates
-  let updates = validateUpdates updateCandidates
-  -- We assume a batch either succeeds or fails atomically when it contains removals.
-  -- Therefore we want to validate removals against the package set with accepted updates applied.
-  let removals = validateRemovals (Map.catMaybes updates.accepted) (Map.keys removalCandidates)
+  let { yes: removalCandidates, no: updateCandidates } = Filterable.partition isNothing candidates
+  -- Updates cannot rely on packages marked for removal. Only accepted updates
+  -- can replace the old versions when we check which removals are safe.
+  let updates = prune (Map.difference previousPackages removalCandidates) updateCandidates
+  let removals = prune (Map.union (Map.catMaybes updates.accepted) previousPackages) removalCandidates
   { accepted: Map.union updates.accepted removals.accepted
   , rejected: Map.union updates.rejected removals.rejected
   }
   where
-  emptyValidated :: ValidatedCandidates
-  emptyValidated = { accepted: Map.empty, rejected: Map.empty }
+  -- Check each round against the same tentative set. Rejecting a change can
+  -- drop a new dependency or restore a dependent that blocks another removal.
+  prune :: Map PackageName Version -> Map PackageName (Maybe Version) -> ValidatedCandidates
+  prune base = go Map.empty
+    where
+    go rejected accepted = do
+      let
+        packages = Map.union (Map.catMaybes accepted) (Map.difference base accepted)
+        failures = accepted # Map.mapMaybeWithKey \name value -> do
+          let
+            check = case value of
+              Nothing -> validateRemoval packages name
+              Just version -> validateUpdate packages name version
+          case check of
+            Left reason -> Just { reason, value }
+            Right _ -> Nothing
+      if Map.isEmpty failures then { accepted, rejected }
+      else go (Map.union failures rejected) (Map.difference accepted failures)
 
-  validateUpdates :: Map PackageName Version -> ValidatedCandidates
-  validateUpdates =
-    flip foldlWithIndex emptyValidated \name acc version -> case validateUpdate name version of
-      Left error ->
-        acc { rejected = Map.insert name { reason: error, value: Just version } acc.rejected }
-      Right _ ->
-        acc { accepted = Map.insert name (Just version) acc.accepted }
-
-  validateUpdate :: PackageName -> Version -> Either String Unit
-  validateUpdate name version = do
+  validateUpdate :: Map PackageName Version -> PackageName -> Version -> Either String Unit
+  validateUpdate packages name version = do
     -- A package can't be "updated" to a lower version of a package that already
     -- exists in the package set.
     case Map.lookup name previousPackages of
@@ -533,47 +481,19 @@ validatePackageSetCandidates index (PackageSet { packages: previousPackages }) c
     let noManifestError = "No manifest entry exists in the registry index."
     Manifest manifest <- note noManifestError (ManifestIndex.lookup name version index)
 
-    let
-      dependencies = Array.fromFoldable (Map.keys manifest.dependencies)
-      -- Note: A proper verification would topologically sort by dependencies
-      -- and  track dropped packages as we go so we can transitively drop
-      -- packages if a dependency in the batch is itself dropped due to a
-      -- validation error.
-      dependencyExists dependency = case Map.lookup dependency candidates of
-        Nothing -> Map.member dependency previousPackages
-        -- This indicates that the dependency is being removed.
-        Just Nothing -> false
-        Just (Just _) -> true
-
-    case Array.filter (not <<< dependencyExists) dependencies of
+    case Array.fromFoldable (Map.keys (Map.difference manifest.dependencies packages)) of
       [] -> pure unit
       missing -> do
         let formatMissing = String.joinWith ", " <<< map PackageName.print
         Left $ "Missing dependencies (" <> formatMissing missing <> ")"
 
-  validateRemovals :: Map PackageName Version -> Set PackageName -> ValidatedCandidates
-  validateRemovals updates removals = do
-    let updatedPackages = Map.union updates previousPackages
-    removals # flip foldl emptyValidated \acc name -> case validateRemoval updatedPackages removals name of
-      Left error ->
-        acc { rejected = Map.insert name { reason: error, value: Nothing } acc.rejected }
-      Right _ ->
-        acc { accepted = Map.insert name Nothing acc.accepted }
-
-  validateRemoval :: Map PackageName Version -> Set PackageName -> PackageName -> Either String Unit
-  validateRemoval updatedPackages removals name = do
-    -- A package can't be removed if it would cause other packages in the set to
-    -- stop compiling, namely because they depend on this package. The
-    -- dependents must also be removed if the removal must be processed.
-    let otherPackages = Map.delete name updatedPackages
-    case Array.filter (dependsOn name) (Map.toUnfoldable otherPackages) of
+  validateRemoval :: Map PackageName Version -> PackageName -> Either String Unit
+  validateRemoval packages name = do
+    case Array.filter (dependsOn name) (Map.toUnfoldable packages) of
       [] -> pure unit
-      dependents -> case Array.filter (fst >>> flip (not Set.member) removals) dependents of
-        -- A package can be removed if the only packages that depend on it are also being removed.
-        [] -> pure unit
-        missing -> do
-          let formatMissing = String.joinWith ", " <<< map (uncurry formatPackageVersion)
-          Left $ "Has dependents that aren't also being removed (" <> formatMissing missing <> ")"
+      dependents -> do
+        let formatMissing = String.joinWith ", " <<< map (uncurry formatPackageVersion)
+        Left $ "Has dependents that aren't also being removed (" <> formatMissing dependents <> ")"
 
   dependsOn :: PackageName -> Tuple PackageName Version -> Boolean
   dependsOn removal (Tuple package version) = fromMaybe false do
