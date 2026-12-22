@@ -19,12 +19,22 @@ export const connectImpl = (path, logger) => {
   return db;
 };
 
-export const selectJobInfoImpl = (db, jobId) => {
-  const stmt = db.prepare(`
-    SELECT * FROM ${JOB_INFO_TABLE}
-    WHERE jobId = ? LIMIT 1
-  `);
-  return stmt.get(jobId);
+export const shouldResumePublishImpl = (db, jobId) => {
+  // A completed failure may have persisted the package but only some plans.
+  // MAX is null for a first submission, 0 for failures only, 1 after success.
+  const job = db.prepare(`
+    SELECT info.resetCount, (
+      SELECT MAX(result.success)
+      FROM ${PUBLISH_JOBS_TABLE} prior
+      JOIN ${JOB_INFO_TABLE} result ON prior.jobId = result.jobId
+      WHERE prior.packageName = job.packageName AND prior.packageVersion = job.packageVersion
+        AND result.finishedAt IS NOT NULL
+    ) AS priorSuccess
+    FROM ${PUBLISH_JOBS_TABLE} job
+    JOIN ${JOB_INFO_TABLE} info ON job.jobId = info.jobId
+    WHERE job.jobId = ?
+  `).get(jobId);
+  return job.resetCount > 0 || job.priorSuccess === 0;
 }
 
 // A generic helper function for inserting a new package, matrix, or package set

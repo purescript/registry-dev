@@ -21,6 +21,7 @@ import Registry.API.V1 as V1
 import Registry.App.API as API
 import Registry.App.CLI.PursVersions as PursVersions
 import Registry.App.Effect.Db as Db
+import Registry.App.Effect.Registry (RegistryRead(..))
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
 import Registry.App.Iris.Temp as Temp
@@ -37,7 +38,7 @@ import Test.Spec as Spec
 
 spec :: Spec.Spec Unit
 spec = do
-  Spec.it "resumes matrix scheduling only for a reset publish, keeping previously queued plans" $ withDatabaseAff \db -> Aff.bracket Tmp.mkTmpDir FS.Extra.remove \workdir -> do
+  Spec.it "resumes scheduling after a reset and a failed snapshot without duplicating queued plans" $ withDatabaseAff \db -> Aff.bracket Tmp.mkTmpDir FS.Extra.remove \workdir -> do
     dhallTypes <- liftEffect $ Path.resolve [] "types"
     packages <- Test.Eff.runBaseEffects $ Registry.readAllMetadataFromDisk "app/fixtures/registry/metadata"
     manifests <- Test.Eff.runBaseEffects $ Registry.readManifestIndexFromDisk "app/fixtures/registry-index"
@@ -52,27 +53,30 @@ spec = do
       name = Utils.unsafePackageName "type-equality"
       version = Utils.unsafeVersion "4.0.1"
       compiler = Utils.unsafeVersion "0.15.10"
-      payload = { name, version, ref: "v4.0.1", compiler: Just compiler, location: Nothing, resolutions: Nothing }
-    jobId <- liftEffect (SQLite.insertPublishJob db { payload }) >>= case _ of
-      SQLite.PublishJobCreated id -> pure id
-      _ -> Aff.throwError $ Aff.error "Expected a new publish job"
-    let
-      run = Test.Eff.runPublishMock env do
+      payload = { name, version, ref: "v4.0.1", compiler: Just compiler, location: Nothing, resolutions: Just Map.empty }
+      submit = liftEffect (SQLite.insertPublishJob db { payload }) >>= case _ of
+        SQLite.PublishJobCreated id -> pure id
+        _ -> Aff.throwError $ Aff.error "Expected a new publish job"
+      run jobId modifyReads = Test.Eff.runPublishMock env do
         services <- Eff.capture :: Eff API.PublishServices String (Environment API.PublishServices)
         Eff.provide (services & Db.live db) do
           startedAt <- Eff.liftEffect nowUTC
           Db.startJob { jobId, startedAt }
-          Jobs.executePublishJob dhallTypes jobId payload
-    run >>= Assert.shouldEqual V1.AlreadyPublished
+          Eff.attempt $ Eff.local modifyReads $ Jobs.executePublishJob dhallTypes jobId payload
+    jobId <- submit
+    run jobId identity >>= Assert.shouldEqual (Right V1.AlreadyPublished)
     liftEffect (SQLite.selectNextMatrixJob db) >>= Assert.shouldEqual (Right Nothing)
 
     -- Simulate shutdown after the first plan was persisted but before finishJob.
     existing <- liftEffect $ SQLite.insertMatrixJob db
       { packageName: name, packageVersion: version, compilerVersion: Utils.unsafeVersion "0.15.12", payload: Map.empty }
     liftEffect (SQLite.resetIncompleteJobs db) >>= Assert.shouldEqual []
-    liftEffect (SQLite.wasJobReset db existing) >>= Assert.shouldEqual false
-    liftEffect (SQLite.wasJobReset db jobId) >>= Assert.shouldEqual true
-    run >>= Assert.shouldEqual V1.AlreadyPublished
+    let broken (RegistryRead ops) = RegistryRead ops { readAllMetadata = Eff.fail "metadata unavailable" }
+    run jobId broken >>= Assert.shouldEqual (Left "metadata unavailable")
+    finishedAt <- nowUTC
+    liftEffect $ SQLite.finishJob db { jobId, finishedAt, success: false, disposition: Nothing, error: Nothing }
+    retry <- submit
+    run retry identity >>= Assert.shouldEqual (Right V1.AlreadyPublished)
     { failed, jobs } <- liftEffect $ SQLite.selectJobs db { since: bottom, until: top, order: V1.ASC, includeCompleted: false }
     failed `Assert.shouldEqual` []
     map (V1.jobInfo >>> _.jobId) jobs `Assert.shouldContain` existing

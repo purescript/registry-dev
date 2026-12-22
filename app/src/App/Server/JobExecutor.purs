@@ -172,10 +172,10 @@ executeJob dhallTypes owner = case _ of
 
 executePublishJob :: forall s. Has (API.PublishServices & Db) s => FilePath -> V1.JobId -> PublishData -> Eff s String V1.PublishJobDisposition
 executePublishJob dhallTypes jobId payload@{ name } = do
-  -- A reset job may have published before it finished enqueuing plans. Replay
-  -- both passes for that job; insertMatrixJob keeps each plan already queued.
-  reset <- Db.wasJobReset jobId
-  let publish = if reset then API.resumePublish else API.publish
+  -- Both shutdown and a failed snapshot can interrupt scheduling after the
+  -- package is durable. insertMatrixJob keeps each plan already queued.
+  resume <- Db.shouldResumePublish jobId
+  let publish = if resume then API.resumePublish else API.publish
   result <- publish dhallTypes payload
   for_ result.matrix \{ compiler, dependencies, version } -> do
     snapshot <- Eff.mapError MatrixBuilder.printSnapshotError MatrixBuilder.readMatrixSnapshot

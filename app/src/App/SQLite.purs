@@ -12,7 +12,6 @@ module Registry.App.SQLite
   , InsertPublishJobResult(..)
   , InsertTransferJob
   , InsertUnpublishJob
-  , JobInfo
   , MatrixJobDetails
   , PackageSetJobDetails
   , PublishJobDetails
@@ -42,8 +41,8 @@ module Registry.App.SQLite
   , selectPackageSetJobByPayload
   , selectTransferJob
   , selectUnpublishJob
+  , shouldResumePublish
   , startJob
-  , wasJobReset
   ) where
 
 import Registry.App.Prelude
@@ -89,49 +88,10 @@ connect { database, logger } = Uncurried.runEffectFn2 connectImpl database (Uncu
 --------------------------------------------------------------------------------
 -- job_info table
 
--- | Metadata about a particular package, package set, or matrix job.
-type JobInfo =
-  { jobId :: JobId
-  , createdAt :: DateTime
-  , startedAt :: Maybe DateTime
-  , finishedAt :: Maybe DateTime
-  , success :: Boolean
-  }
+foreign import shouldResumePublishImpl :: EffectFn2 SQLite String Boolean
 
-type JSJobInfo =
-  { jobId :: String
-  , createdAt :: String
-  , startedAt :: Nullable String
-  , finishedAt :: Nullable String
-  , success :: Int
-  , resetCount :: Int
-  }
-
--- jobInfoFromJSRep :: JSJobInfo -> Either String JobInfo
--- jobInfoFromJSRep { jobId, createdAt, startedAt, finishedAt, success } = do
---   created <- DateTime.unformat Internal.Format.iso8601DateTime createdAt
---   started <- traverse (DateTime.unformat Internal.Format.iso8601DateTime) (toMaybe startedAt)
---   finished <- traverse (DateTime.unformat Internal.Format.iso8601DateTime) (toMaybe finishedAt)
---   isSuccess <- toSuccess success
---   pure
---     { jobId: JobId jobId
---     , createdAt: created
---     , startedAt: started
---     , finishedAt: finished
---     , success: isSuccess
---     }
-
-foreign import selectJobInfoImpl :: EffectFn2 SQLite String (Nullable JSJobInfo)
-
-wasJobReset :: SQLite -> JobId -> Effect Boolean
-wasJobReset db (JobId jobId) = do
-  info <- Uncurried.runEffectFn2 selectJobInfoImpl db jobId
-  pure $ maybe false (\job -> job.resetCount > 0) (toMaybe info)
-
--- selectJobInfo :: SQLite -> JobId -> Effect (Either String (Maybe JobInfo))
--- selectJobInfo db (JobId jobId) = do
---   maybeJobInfo <- map toMaybe $ Uncurried.runEffectFn2 selectJobInfoImpl db jobId
---   pure $ traverse jobInfoFromJSRep maybeJobInfo
+shouldResumePublish :: SQLite -> JobId -> Effect Boolean
+shouldResumePublish db (JobId jobId) = Uncurried.runEffectFn2 shouldResumePublishImpl db jobId
 
 finishJob :: SQLite -> FinishJob -> Effect Unit
 finishJob db = Uncurried.runEffectFn2 finishJobImpl db <<< finishJobToJSRep
