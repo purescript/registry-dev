@@ -19,11 +19,13 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (elem, foldM)
 import Data.FoldableWithIndex (foldMapWithIndex)
+import Data.List as List
 import Data.Map as Map
 import Data.Set as Set
 import Data.Set.NonEmpty as NonEmptySet
 import Data.String as String
 import Effect.Aff as Aff
+import Effect.Ref as Ref
 import Iris.Effect (class Has, type (&))
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
@@ -128,9 +130,24 @@ type BuildPlanEntry = { version :: Version, hash :: Sha256, bytes :: Number }
 installBuildPlan :: forall s. Has (Storage & Log) s => Map PackageName BuildPlanEntry -> FilePath -> Eff s String Unit
 installBuildPlan resolutions dependenciesDir = do
   Iris.fromAff $ FS.Extra.ensureDirectory dependenciesDir
-  -- We fetch every dependency at its resolved version, unpack the tarball, and
-  -- store the resulting source code in a specified directory for dependencies.
-  forWithIndex_ resolutions \name { version, hash, bytes } -> do
+  pending <- Eff.liftEffect $ Ref.new (Map.toUnfoldable resolutions)
+  let
+    claim = Ref.modify'
+      ( case _ of
+          List.Nil -> { state: List.Nil, value: Nothing }
+          List.Cons entry rest -> { state: rest, value: Just entry }
+      )
+      pending
+    worker = do
+      Eff.liftEffect claim >>= case _ of
+        Nothing -> pure unit
+        Just entry -> install entry *> worker
+    -- A successful worker only exits when the queue is empty. On failure,
+    -- close it before Iris interrupts and joins the other workers.
+    stop = Eff.liftEffect $ Ref.write List.Nil pending
+  Parallel.parSequence_ $ Array.replicate (min 4 (Map.size resolutions)) (Eff.finally stop worker)
+  where
+  install (Tuple name { version, hash, bytes }) = do
     let
       -- This filename uses the format the directory name will have once
       -- unpacked, ie. package-name-major.minor.patch

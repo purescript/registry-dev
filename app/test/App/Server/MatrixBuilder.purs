@@ -10,18 +10,26 @@ import Effect.Aff as Aff
 import Effect.Ref as Ref
 import Iris.Effect.Deferred as Deferred
 import Iris.Effect.Eff as Eff
+import Iris.Effect.Environment ((&))
 import Iris.Effect.Environment as Environment
 import Iris.Effect.Time as Time
+import Node.FS.Aff as FS.Aff
+import Node.Path as Path
 import Registry.API.V1 (Job(..), SortOrder(..))
 import Registry.API.V1 as V1
+import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Registry (RegistryRead(..))
+import Registry.App.Effect.Storage (Storage(..))
 import Registry.App.Iris.Aff as Iris
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.MatrixBuilder as MatrixBuilder
+import Registry.Foreign.FSExtra as FS.Extra
+import Registry.Foreign.Tmp as Tmp
 import Registry.ManifestIndex as ManifestIndex
 import Registry.PackageName as PackageName
 import Registry.Solver as Solver
-import Registry.Test.Assert.Eff (emptyRegistryRead, runBaseEffects, runRegistryMock)
+import Registry.Test.Assert.Eff (emptyRegistryRead, emptyStorage, runBaseEffects, runRegistryMock)
+import Registry.Test.Fixtures as Fixtures
 import Registry.Test.Utils as Utils
 import Test.Registry.App.SQLite (withDatabaseAff)
 import Test.Spec as Spec
@@ -29,6 +37,55 @@ import Test.Spec.Assertions as Assert
 
 spec :: Spec.Spec Unit
 spec = do
+  Spec.describe "installBuildPlan" do
+    let
+      packages =
+        [ Tuple "console" "6.1.0"
+        , Tuple "effect" "4.0.0"
+        , Tuple "prelude" "6.0.1"
+        , Tuple "slug" "3.0.0"
+        , Tuple "unsafe-coerce" "6.0.0"
+        ]
+      plan = Map.fromFoldable $ packages <#> \(Tuple name version) ->
+        Tuple (Utils.unsafePackageName name) { version: Utils.unsafeVersion version, hash: Fixtures.defaultHash, bytes: 1.0 }
+      install download dir = do
+        let Storage ops = emptyStorage
+        Eff.provide (Storage ops { download = download } & (mempty :: Log)) $ MatrixBuilder.installBuildPlan plan dir
+
+    Spec.it "unpacks the whole plan and removes every archive before returning" $ Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do
+      let
+        download _ _ path _ = Iris.fromAff $ FS.Aff.copyFile (Path.concat [ "app", "fixtures", "registry-storage", Path.basename path ]) path
+      result <- Iris.toAff $ install download dir
+      result `Assert.shouldEqual` Right unit
+      files <- Array.sort <$> FS.Aff.readdir dir
+      files `Assert.shouldEqual` (packages <#> \(Tuple name version) -> name <> "-" <> version)
+
+    Spec.it "stops claiming work immediately on a synchronous failure" $ Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do
+      started <- liftEffect $ Ref.new 0
+      let download _ _ _ _ = Eff.liftEffect (Ref.modify_ (_ + 1) started) *> Eff.fail "download failed"
+      result <- Iris.toAff $ install download dir
+      result `Assert.shouldEqual` Left "download failed"
+      liftEffect (Ref.read started) >>= Assert.shouldEqual 1
+
+    Spec.it "runs four installs at once, cancels and joins siblings on failure, and skips queued work" $ Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do
+      started <- liftEffect $ Ref.new 0
+      released <- liftEffect $ Ref.new 0
+      result <- Iris.toAff $ Time.timeout 2_000 do
+        ready <- Deferred.new
+        blocked <- Deferred.new
+        let
+          cleanup = Time.sleep 0 *> Eff.liftEffect (Ref.modify_ (_ + 1) released)
+          download _ _ _ _ = do
+            n <- Eff.liftEffect $ Ref.modify (_ + 1) started
+            if n == 1 then Deferred.await ready *> Eff.fail "download failed"
+            else Eff.finally cleanup do
+              when (n == 4) $ void $ Deferred.complete ready unit
+              Deferred.await blocked
+        install download dir
+      result `Assert.shouldEqual` Left "download failed"
+      liftEffect (Ref.read started) >>= Assert.shouldEqual 4
+      liftEffect (Ref.read released) >>= Assert.shouldEqual 3
+
   Spec.it "a failed snapshot read interrupts its sibling and waits for cleanup" do
     released <- liftEffect $ Ref.new false
     result <- Iris.toAff $ Time.timeout 2_000 do
