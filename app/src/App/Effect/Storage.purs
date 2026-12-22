@@ -162,23 +162,21 @@ live { s3: key, cache: dir, s3ApiUrl, s3BucketUrl } = do
 
         Log.debug $ "Deleting " <> package
         s3 <- connectS3 key s3BucketUrl
-        published <- withRetryListObjects s3 name
-        if Array.elem packagePath published then do
-          Log.debug $ "Deleting release from the bucket at path " <> packagePath
-          let deleteParams = { key: packagePath }
-          Eff.attempt (Retry.once (Milliseconds 30_000.0) (Iris.tryAff (S3.deleteObject s3 deleteParams))) >>= case _ of
-            Left Retry.TimedOut -> do
-              Log.error $ "Timed out when attempting to delete the release of " <> package <> " from S3 at the path " <> packagePath
-              Eff.fail $ "Could not delete " <> package <> " from the storage backend."
-            Left (Retry.Rejected error) -> do
-              Log.error $ "Failed to delete object from S3 because of an exception: " <> Aff.message error
-              Eff.fail $ "Could not delete package " <> package <> " due to an error connecting to the storage backend."
-            Right _ -> do
-              Log.debug $ "Deleted release of " <> package <> " from S3 at the path " <> packagePath
-              Cache.delete cache (Tarball name version)
-        else do
-          Log.error $ packagePath <> " does not exist on S3 (available: " <> String.joinWith ", " published <> ")"
-          Eff.fail $ "Could not delete " <> package <> " because it does not exist in the storage backend."
+        let
+          params = { key: packagePath }
+          describe Retry.TimedOut = "request timed out"
+          describe (Retry.Rejected err) = Aff.message err
+          exists = Eff.mapError (append ("Could not check S3 object " <> packagePath <> ": ") <<< describe) $
+            Retry.once (Milliseconds 5_000.0) (Iris.tryAff (S3.objectExists s3 params))
+        -- The previous attempt may have deleted the object but lost the reply.
+        -- Check the key itself, since a package listing can be truncated.
+        whenM exists do
+          Eff.attempt (Retry.once (Milliseconds 30_000.0) (Iris.tryAff (S3.deleteObject s3 params))) >>= case _ of
+            Right _ -> Log.debug $ "Deleted " <> packagePath <> " from S3."
+            Left failure -> do
+              Log.warn $ "Could not confirm deletion of " <> packagePath <> ": " <> describe failure
+              whenM exists $ Eff.fail $ "Could not delete " <> package <> ": the tarball is still present in S3."
+        Cache.delete cache (Tarball name version)
     }
 
 -- | A storage effect that reads from the registry but does not write to it.

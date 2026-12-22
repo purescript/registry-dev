@@ -19,6 +19,7 @@ module Registry.App.API
   , parseSourceManifest
   , printLicenseValidationError
   , publish
+  , resumePublish
   , removeIgnoredTarballFiles
   , validateLicense
   ) where
@@ -558,7 +559,15 @@ parseSourceManifest dhallTypes { packageDir, name, version, ref, location } = do
 -- | upload. If it has been published before then the existing metadata will be
 -- | updated with the new version.
 publish :: forall s. Has PublishServices s => FilePath -> PublishData -> Eff s String PublishResult
-publish dhallTypes payload = Temp.withTempDir \tmp -> do
+publish = publishWith NewSubmission
+
+resumePublish :: forall s. Has PublishServices s => FilePath -> PublishData -> Eff s String PublishResult
+resumePublish = publishWith Interrupted
+
+data Submission = NewSubmission | Interrupted
+
+publishWith :: forall s. Has PublishServices s => Submission -> FilePath -> PublishData -> Eff s String PublishResult
+publishWith submission dhallTypes payload = Temp.withTempDir \tmp -> do
   let printedName = PackageName.print payload.name
 
   Log.debug $ "Publishing package " <> printedName <> " with payload:\n" <> stringifyJson Operation.publishCodec payload
@@ -766,11 +775,14 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       Log.notice "Verified the existing package tarball and reconciled its registry metadata and manifest."
 
     matrix = { compiler, dependencies: receivedManifest.dependencies, version: receivedManifest.version }
+    duplicate = case submission of
+      NewSubmission -> { disposition: AlreadyPublished, matrix: Nothing }
+      Interrupted -> { disposition: AlreadyPublished, matrix: Just matrix }
     reconciledResult =
       if isNothing existingManifest then
         { disposition: Published, matrix: Just matrix }
       else
-        { disposition: AlreadyPublished, matrix: Nothing }
+        duplicate
 
   case existingPublishedVersion of
     Just _ | Just url <- existingPursuitUrl -> do
@@ -778,7 +790,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
         [ "This version is already fully published in registry storage, metadata, the manifest index, and Pursuit: "
         , url
         ]
-      pure { disposition: AlreadyPublished, matrix: Nothing }
+      pure duplicate
 
     -- If metadata already contains this version, first reconcile storage and
     -- both Git repositories, then retry any missing Pursuit documentation.
@@ -861,7 +873,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       -- and installed dependencies and use that to determine if the manifest
       -- contains any unused or missing dependencies.
       PursGraphCache graphs <- Eff.service @PursGraphCache
-      graphKey <- PursGraph <$> buildKey (Manifest receivedManifest) validatedResolutions pursGraphCompiler
+      graphKey <- PursGraph <$> buildKey downloadedPackage (Manifest receivedManifest) validatedResolutions pursGraphCompiler
       pursGraphResult <- Cache.get graphs graphKey >>= case _ of
         Just cached -> do
           Log.debug "Using cached purs graph result"
@@ -869,8 +881,9 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
         Nothing -> do
           Log.debug "No cached purs graph, running purs graph..."
           result <- Iris.fromAff (Purs.callCompiler { command: pursGraphCmd, version: Just pursGraphCompiler, cwd: Nothing })
-          let normalizedResult = map normalizePaths result
-          Cache.put graphs graphKey normalizedResult
+          case result of
+            Right graph -> Cache.put graphs graphKey (Right (normalizePaths graph))
+            Left _ -> pure unit
           pure result
 
       case pursGraphResult of
@@ -946,7 +959,7 @@ publish dhallTypes payload = Temp.withTempDir \tmp -> do
       -- compilation with the same manifest/resolutions/compiler, skip compilation.
       let manifest = Manifest receivedManifest
       CompilerCache compilations <- Eff.service @CompilerCache
-      key <- Compilation <$> buildKey manifest validatedResolutions compiler
+      key <- Compilation <$> buildKey packageSource manifest validatedResolutions compiler
       Cache.get compilations key >>= case _ of
         Just { result: Right _ } -> do
           Log.debug "Using cached successful compilation, skipping compilation step"
@@ -1113,7 +1126,7 @@ findAllCompilers { source, manifest, compilers } = do
             , Version.print target
             , ")."
             ]
-        key <- Compilation <$> buildKey manifest resolutions target
+        key <- Compilation <$> buildKey source manifest resolutions target
         Cache.get compilations key >>= case _ of
           Nothing -> do
             Log.debug $ "No cached compilation, compiling with compiler " <> Version.print target
@@ -1372,11 +1385,17 @@ instance CacheKey PursGraph (Either CompilerFailure String) where
 instance FsEncodable PursGraph (Either CompilerFailure String) where
   encoding _ = Cache.json $ CJ.Common.either Purs.compilerFailureCodec CJ.string
 
-buildKey :: forall s e. Manifest -> Map PackageName Version -> Version -> Eff s e String
-buildKey (Manifest manifest) resolutions compiler = do
-  let inputs = foldlWithIndex (\name prev version -> formatPackageVersion name version <> prev) "" resolutions
-  hash <- Eff.liftEffect $ Sha256.hashString inputs
-  pure $ String.joinWith "__" [ PackageName.print manifest.name, Version.print manifest.version, Version.print compiler, Sha256.print hash ]
+-- Graph reads the checkout, while compilation reads the filtered package.
+-- Fingerprint each tree separately, including FFI files and relative paths.
+buildKey :: forall s. FilePath -> Manifest -> Map PackageName Version -> Version -> Eff s String String
+buildKey root (Manifest manifest) resolutions compiler = do
+  { succeeded, failed } <- Iris.fromAff $ FastGlob.match' root [ "src/**/*" ] { include: FastGlob.FilesOnly }
+  unless (Array.null failed) $ Eff.fail "Cannot cache sources outside the package directory."
+  files <- for (Array.sort succeeded) \path -> do
+    hash <- Iris.fromAff $ Sha256.hashFile (Path.concat [ root, path ])
+    pure [ path, Sha256.print hash ]
+  let inputs = [ formatPackageVersion manifest.name manifest.version, Version.print compiler, stringifyJson (Internal.Codec.packageMap Version.codec) resolutions, stringifyJson (CJ.array (CJ.array CJ.string)) files ]
+  Sha256.print <$> Eff.liftEffect (Sha256.hashString $ stringifyJson (CJ.array CJ.string) inputs)
 
 -- | Errors that can occur when validating license consistency
 data LicenseValidationError = LicenseMismatch { manifest :: License, detected :: Array License }

@@ -668,6 +668,16 @@ let
       ]
   ) storageTarballs;
 
+  # HEAD checks the same object state as GET without serving the tarball.
+  headMappings = map (mapping: {
+    inherit (mapping) scenarioName requiredScenarioState;
+    request = {
+      method = "HEAD";
+      urlPath = mapping.request.url;
+    };
+    response.status = mapping.response.status;
+  }) s3Mappings;
+
   # Generate s3Files list from fixtures (tarballs for bodyFileName references)
   s3Files = map (pkg: {
     name = pkg.fileName;
@@ -994,7 +1004,7 @@ let
   ];
 
   # Combined storage mappings (S3 + bucket + Pursuit)
-  storageMappings = s3Mappings ++ bucketMappings ++ pursuitMappings;
+  storageMappings = s3Mappings ++ headMappings ++ bucketMappings ++ pursuitMappings;
   storageFiles = s3Files;
 
   # Wiremock root directory builder

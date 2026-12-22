@@ -6,21 +6,25 @@ import Data.Map as Map
 import Effect.Aff as Aff
 import Effect.Ref as Ref
 import Iris.Effect.Eff as Eff
+import Iris.Effect.Environment ((&))
 import Iris.Effect.Environment as Environment
 import Node.Path as Path
 import Registry.API.V1 (JobId(..))
 import Registry.App.CLI.Git as Git
+import Registry.App.Effect.GitHub as GitHub
 import Registry.App.Effect.Log (Log(..))
 import Registry.App.Effect.Registry (WriteMode(..))
 import Registry.App.Effect.Registry as Registry
 import Registry.App.Iris.Aff as Iris
 import Registry.Foreign.FSExtra as FS.Extra
+import Registry.Foreign.Octokit as Octokit
 import Registry.Foreign.Tmp as Tmp
+import Registry.ManifestIndex as ManifestIndex
 import Registry.Metadata (Metadata(..))
 import Registry.Metadata as Metadata
 import Registry.Test.Assert as Assert
 import Registry.Test.Fixtures (defaultHash, defaultLocation)
-import Registry.Test.Utils (unsafeDateTime, unsafeNonEmptyArray, unsafePackageName, unsafeVersion)
+import Registry.Test.Utils (unsafeDateTime, unsafeManifest, unsafeNonEmptyArray, unsafePackageName, unsafeVersion)
 import Test.Spec as Spec
 
 spec :: Spec.Spec Unit
@@ -30,6 +34,42 @@ spec = do
     Registry.appendJobIdToCommitMessage Nothing message `Assert.shouldEqual` message
     Registry.appendJobIdToCommitMessage (Just (JobId "job-123")) message `Assert.shouldEqual`
       "Update metadata for prelude\n\nJob ID: job-123"
+
+  Spec.it "resumes manifest removal without deleting a different version or breaking dependents" do
+    Aff.bracket Tmp.mkTmpDir FS.Extra.remove \tmp -> do
+      let
+        dir = Path.concat [ tmp, "registry-index" ]
+        name = unsafePackageName "prelude"
+        version = unsafeVersion "6.0.1"
+        dependent = unsafePackageName "effect"
+        githubApiUrl = "http://127.0.0.1"
+      for_
+        [ unsafeManifest "prelude" "5.0.0" []
+        , unsafeManifest "prelude" "6.0.1" []
+        , unsafeManifest "effect" "4.0.0" [ Tuple "prelude" ">=6.0.0 <7.0.0" ]
+        ]
+        \manifest -> ManifestIndex.insertIntoEntryFile dir manifest >>= Assert.shouldEqualRight unit
+      now <- nowUTC
+      debouncer <- liftEffect $ Ref.new (Map.singleton dir now)
+      cacheRef <- Registry.newCacheRef
+      ref <- GitHub.newCacheRef
+      octokit <- Octokit.newOctokit (Octokit.GitHubToken "test") githubApiUrl
+      let
+        env = { jobId: Nothing, repos: Registry.defaultRepos, workdir: tmp, pull: Git.ForceClean, write: ReadOnly, debouncer, cacheRef }
+        logger = mempty :: Log
+      result <- Iris.toAff do
+        reader <- Eff.provide (Environment.singleton logger) (Registry.liveRead env)
+        github <- Eff.provide (Environment.singleton logger) (GitHub.live { ref, cache: tmp, octokit, githubApiUrl })
+        writer <- Eff.provide (reader & github & logger) (Registry.liveWrite env)
+        Eff.provide (reader & writer) do
+          blocked <- Eff.attempt $ Registry.deleteManifest name version
+          Registry.deleteManifest dependent (unsafeVersion "4.0.0")
+          Registry.deleteManifest dependent (unsafeVersion "4.0.0")
+          Registry.deleteManifest name version
+          Registry.deleteManifest name version
+          remaining <- Registry.readAllManifests
+          pure { blocked: not (isRight blocked), remaining: ManifestIndex.toArray remaining }
+      Assert.shouldEqualRight { blocked: true, remaining: [ unsafeManifest "prelude" "5.0.0" [] ] } result
 
   -- A single-package read must not seed the cache with a singleton map that
   -- readAllMetadata would mistake for the complete set.

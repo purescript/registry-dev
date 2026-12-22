@@ -163,6 +163,19 @@ spec = do
         API.publish env.dhallTypes effectPublishArgs >>= case _ of
           { disposition: V1.AlreadyPublished, matrix: Nothing } -> pure unit
           _ -> Eff.fail $ "Expected publishing " <> formatPackageVersion name version <> " twice to report an already-published disposition without matrix follow-up."
+        API.resumePublish env.dhallTypes effectPublishArgs >>= case _ of
+          { disposition: V1.AlreadyPublished, matrix: Just plan } | plan.version == version && Just plan.compiler == effectPublishArgs.compiler -> pure unit
+          _ -> Eff.fail "Expected a reset job to resume scheduling for the published version."
+
+    Spec.it "rechecks changed source under the same ref and version" \env -> do
+      Test.Eff.runPublishMock env do
+        void $ API.publish env.dhallTypes effectPublishArgs
+        Iris.fromAff $ resetPublicationState env
+        let path = Path.concat [ env.githubDir, "effect-4.0.0", "src", "Effect.purs" ]
+        original <- Iris.fromAff $ FS.Aff.readTextFile UTF8 path
+        Iris.fromAff $ FS.Aff.writeTextFile UTF8 path (original <> "\nbroken :: Int\nbroken = true\n")
+        expectPublishFailure env.dhallTypes "compiler error"
+        assertPublicationState effectName effectVersion { storage: false, metadata: false, manifest: false }
 
     Spec.it "Rejects fetched manifest identity mismatches before durable writes" \env -> do
       Test.Eff.runPublishMock env do

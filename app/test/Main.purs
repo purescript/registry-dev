@@ -13,6 +13,7 @@ import Test.Registry.App.Effect.Cache as Test.Effect.Cache
 import Test.Registry.App.Effect.GitHub as Test.Effect.GitHub
 import Test.Registry.App.Effect.PackageSets as Test.Effect.PackageSets
 import Test.Registry.App.Effect.Registry as Test.Effect.Registry
+import Test.Registry.App.Effect.Storage as Test.Effect.Storage
 import Test.Registry.App.GitHubIssue as Test.GitHubIssue
 import Test.Registry.App.Iris.Aff as Test.Iris.Aff
 import Test.Registry.App.Iris.Retry as Test.Iris.Retry
@@ -48,6 +49,7 @@ main = runSpecAndExitProcess' config [ consoleReporter ] do
     Spec.describe "GitHub" Test.Effect.GitHub.spec
     Test.Effect.PackageSets.spec
     Spec.describe "Registry" Test.Effect.Registry.spec
+    Spec.describe "Storage" Test.Effect.Storage.spec
 
   Spec.describe "Registry.App.GitHubIssue" do
     Test.GitHubIssue.spec

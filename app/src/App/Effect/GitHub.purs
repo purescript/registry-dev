@@ -83,11 +83,11 @@ getCommitDate address commitSha = Eff.call \(GitHub ops) -> ops.getCommitDate ad
 
 type RequestResult = { modified :: DateTime, response :: JSON }
 
-newtype RequestKey = RequestKey GitHubRoute
+data RequestKey = RequestKey URL GitHubRoute
 newtype CacheRef = CacheRef (Cache RequestKey RequestResult)
 
 instance CacheKey RequestKey RequestResult where
-  keyId (RequestKey route) = "Request__" <> Octokit.printGitHubRoute route
+  keyId (RequestKey base route) = "Request__" <> base <> " " <> Octokit.printGitHubRoute route
 
 instance FsEncodable RequestKey RequestResult where
   encoding _ = Cache.json $ CJ.named "RequestResult" $ CJ.Record.object
@@ -137,11 +137,11 @@ live env = do
 -- Only successful reads are reusable. Team membership authorizes writes and
 -- always goes directly to GitHub.
 cached :: forall s a. Has Log s => GitHubEnv -> (Request a -> Eff s GitHubError a) -> Request a -> Eff s GitHubError a
-cached { ref: CacheRef memory, cache: dir } fetch req = do
+cached { ref: CacheRef memory, cache: dir, githubApiUrl } fetch req = do
   now <- Eff.liftEffect nowUTC
   let
     cache = Cache.layered memory (Cache.fs dir)
-    key = RequestKey req.route
+    key = RequestKey githubApiUrl req.route
     refresh = do
       value <- fetch req
       Cache.put cache key { modified: now, response: CJ.encode req.codec value }

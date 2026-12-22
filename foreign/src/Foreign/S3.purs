@@ -7,6 +7,7 @@ module Registry.Foreign.S3
   , deleteAllObjects
   , deleteObject
   , listObjects
+  , objectExists
   , putObject
   ) where
 
@@ -89,23 +90,29 @@ putObject space params = do
   res <- liftAff $ Abort.withSignal \signal -> Promise.toAffE (runEffectFn3 putObjectImpl space.conn jsParams signal)
   pure { eTag: res."ETag" }
 
--- https://docs.aws.amazon.com/AWSJavaScriptSDK/latest/AWS/S3.html#deleteObject-property
-type JSDeleteParams =
+type JSObjectParams =
   { "Bucket" :: String
   , "Key" :: String
   }
 
+type ObjectParams = { key :: String }
+
+foreign import objectExistsImpl :: EffectFn3 S3 JSObjectParams AbortSignal (Promise Boolean)
+
+-- | Check the exact key. Only a NotFound response means absence.
+objectExists :: forall m. MonadAff m => Space -> ObjectParams -> m Boolean
+objectExists space params = do
+  let jsParams = { "Bucket": space.bucket, "Key": params.key }
+  liftAff $ Abort.withSignal \signal -> Promise.toAffE (runEffectFn3 objectExistsImpl space.conn jsParams signal)
+
+-- https://docs.aws.amazon.com/AWSJavaScriptSDK/latest/AWS/S3.html#deleteObject-property
 type JSDeleteResponse =
   { "DeleteMarker" :: Boolean
   , "VersionId" :: String
   , "RequestCharged" :: String
   }
 
-foreign import deleteObjectImpl :: EffectFn3 S3 JSDeleteParams AbortSignal (Promise JSDeleteResponse)
-
-type DeleteParams =
-  { key :: String
-  }
+foreign import deleteObjectImpl :: EffectFn3 S3 JSObjectParams AbortSignal (Promise JSDeleteResponse)
 
 type DeleteResponse =
   { deleteMarker :: Boolean
@@ -113,7 +120,7 @@ type DeleteResponse =
   , requestCharged :: String
   }
 
-deleteObject :: forall m. MonadAff m => Space -> DeleteParams -> m DeleteResponse
+deleteObject :: forall m. MonadAff m => Space -> ObjectParams -> m DeleteResponse
 deleteObject space params = do
   let jsParams = { "Bucket": space.bucket, "Key": params.key }
   result <- liftAff $ Abort.withSignal \signal -> Promise.toAffE (runEffectFn3 deleteObjectImpl space.conn jsParams signal)

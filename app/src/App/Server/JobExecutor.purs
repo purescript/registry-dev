@@ -1,5 +1,6 @@
 module Registry.App.Server.JobExecutor
-  ( runJobExecutor
+  ( executePublishJob
+  , runJobExecutor
   , runTimedJob
   ) where
 
@@ -36,6 +37,7 @@ import Registry.App.Server.Env as Env
 import Registry.App.Server.MatrixBuilder (MatrixSolverResult)
 import Registry.App.Server.MatrixBuilder as MatrixBuilder
 import Registry.ManifestIndex as ManifestIndex
+import Registry.Operation (PublishData)
 import Registry.PackageName as PackageName
 import Registry.Version as Version
 
@@ -153,17 +155,7 @@ jobTimeout = case _ of
 
 executeJob :: FilePath -> Owner -> Job -> Eff ServerServices String (Maybe V1.PublishJobDisposition)
 executeJob dhallTypes owner = case _ of
-  PublishJob { payload: payload@{ name } } -> do
-    result <- API.publish dhallTypes payload
-    for_ result.matrix \{ compiler, dependencies, version } -> do
-      -- At this point this package has been verified with one compiler only.
-      -- So we need to enqueue compilation jobs for (1) same package, all the other
-      -- compilers, and (2) same compiler, all packages that depend on this one
-      snapshot <- MatrixBuilder.readMatrixSnapshot
-      let solverData = { compiler, name, version, dependencies, snapshot }
-      void $ MatrixBuilder.solveForAllCompilers solverData enqueueMatrixJob
-      void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
-    pure $ Just result.disposition
+  PublishJob { jobId, payload } -> Just <$> executePublishJob dhallTypes jobId payload
   UnpublishJob { payload } -> API.authenticated owner payload $> Nothing
   TransferJob { payload } -> API.authenticated owner payload $> Nothing
   MatrixJob details@{ packageName, packageVersion } -> do
@@ -177,6 +169,20 @@ executeJob dhallTypes owner = case _ of
     void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
     pure Nothing
   PackageSetJob payload -> API.packageSetUpdate payload $> Nothing
+
+executePublishJob :: forall s. Has (API.PublishServices & Db) s => FilePath -> V1.JobId -> PublishData -> Eff s String V1.PublishJobDisposition
+executePublishJob dhallTypes jobId payload@{ name } = do
+  -- A reset job may have published before it finished enqueuing plans. Replay
+  -- both passes for that job; insertMatrixJob keeps each plan already queued.
+  reset <- Db.wasJobReset jobId
+  let publish = if reset then API.resumePublish else API.publish
+  result <- publish dhallTypes payload
+  for_ result.matrix \{ compiler, dependencies, version } -> do
+    snapshot <- MatrixBuilder.readMatrixSnapshot
+    let solverData = { compiler, name, version, dependencies, snapshot }
+    void $ MatrixBuilder.solveForAllCompilers solverData enqueueMatrixJob
+    void $ MatrixBuilder.solveDependantsForCompiler solverData enqueueMatrixJob
+  pure result.disposition
 
 enqueueMatrixJob :: forall s e. Has (Db & Log) s => MatrixSolverResult -> Eff s e Unit
 enqueueMatrixJob { compiler, resolutions, name, version } = do

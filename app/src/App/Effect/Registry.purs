@@ -502,22 +502,60 @@ liveWrite env = do
   removeManifest name version = do
     let formatted = formatPackageVersion name version
     Log.info $ "Deleting manifest for " <> formatted
+    -- A failed commit or push can leave the checkout ahead of our cache.
+    Cache.delete cache manifestsKey
     index <- readAllManifests
-    case ManifestIndex.delete ManifestIndex.ConsiderRanges name version index of
-      Left error ->
-        Eff.fail $ Array.fold
-          [ "Can't delete " <> formatted <> " from manifest index because it would produce unsatisfied dependencies:"
-          , printJson (Internal.Codec.packageMap (Internal.Codec.versionMap (Internal.Codec.packageMap Range.codec))) error
-          ]
-      Right updated -> do
-        commitResult <- writeCommitPush "Failed to delete and commit manifest: " (CommitManifestEntry name) \indexPath -> do
-          Iris.fromAff (ManifestIndex.removeFromEntryFile indexPath name version) >>= case _ of
-            Left error -> Eff.fail $ "Could not remove manifest for " <> formatted <> " from its entry file in DeleteManifest: " <> error
-            Right _ -> pure $ "Remove manifest entry for " <> formatted
-        case commitResult of
-          Git.NoChange -> Log.info "Did not commit manifest because it already didn't exist."
-          Git.Changed -> Log.info "Wrote and committed manifest."
-        Cache.put cache manifestsKey updated
+    -- On a resumed unpublish the entry file may be gone, or its only
+    -- remaining version may be a different release.
+    case ManifestIndex.lookup name version index of
+      Nothing -> case env.write of
+        ReadOnly -> pure unit
+        CommitAs _ -> resumeManifestRemoval index name version
+      Just _ -> case ManifestIndex.delete ManifestIndex.ConsiderRanges name version index of
+        Left error ->
+          Eff.fail $ Array.fold
+            [ "Can't delete " <> formatted <> " from manifest index because it would produce unsatisfied dependencies:"
+            , printJson (Internal.Codec.packageMap (Internal.Codec.versionMap (Internal.Codec.packageMap Range.codec))) error
+            ]
+        Right updated -> do
+          commitResult <- writeCommitPush "Failed to delete and commit manifest: " (CommitManifestEntry name) \indexPath -> do
+            Iris.fromAff (ManifestIndex.removeFromEntryFile indexPath name version) >>= case _ of
+              Left error -> Eff.fail $ "Could not remove manifest for " <> formatted <> " from its entry file in DeleteManifest: " <> error
+              Right _ -> pure $ "Remove manifest entry for " <> formatted
+          case commitResult of
+            Git.NoChange -> Log.info "Did not commit manifest because it already didn't exist."
+            Git.Changed -> Log.info "Wrote and committed manifest."
+          Cache.put cache manifestsKey updated
+
+  resumeManifestRemoval index name version = do
+    let
+      dir = repoPath env ManifestIndexRepo
+      path = ManifestIndex.packageEntryFilePath name
+      formatted = formatPackageVersion name version
+      git args = Git.withGit dir args (append ("Could not verify removal of " <> formatted <> ": "))
+      unrelated = Eff.fail $ "Cannot resume removal of " <> formatted <> " with unrelated local changes."
+    { status, dirty } <- Git.gitStatus dir
+    changed <- git [ "diff", "--name-only", "@{upstream}", "--", path ]
+    unless (String.null changed) do
+      upstream <- git [ "show", "@{upstream}:" <> path ]
+      entries <- either Eff.fail pure (ManifestIndex.parseEntry upstream)
+      let
+        removed (Manifest m) = m.name == name && m.version == version
+        remaining = Array.fromFoldable $ Map.values $ fromMaybe Map.empty $ Map.lookup name (ManifestIndex.toMap index)
+      unless (any removed entries && NonEmptyArray.filter (not <<< removed) entries == remaining) unrelated
+      case status of
+        Git.Current -> do
+          staged <- git [ "diff", "--cached", "--name-only" ]
+          unless (String.null staged) do
+            unless (staged == path) unrelated
+            -- git add cannot name a file whose deletion is already staged.
+            void $ git [ "restore", "--staged", "--", path ]
+          void $ commit (CommitManifestEntry name) ("Remove manifest entry for " <> formatted)
+        Git.Ahead 1 | isNothing dirty -> do
+          pending <- git [ "diff", "--name-only", "@{upstream}", "HEAD" ]
+          unless (pending == path) unrelated
+        _ -> unrelated
+      void $ push ManifestIndexRepo
 
   saveMetadata name metadata = do
     let printedName = PackageName.print name

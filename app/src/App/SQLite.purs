@@ -43,6 +43,7 @@ module Registry.App.SQLite
   , selectTransferJob
   , selectUnpublishJob
   , startJob
+  , wasJobReset
   ) where
 
 import Registry.App.Prelude
@@ -103,6 +104,7 @@ type JSJobInfo =
   , startedAt :: Nullable String
   , finishedAt :: Nullable String
   , success :: Int
+  , resetCount :: Int
   }
 
 -- jobInfoFromJSRep :: JSJobInfo -> Either String JobInfo
@@ -120,6 +122,11 @@ type JSJobInfo =
 --     }
 
 foreign import selectJobInfoImpl :: EffectFn2 SQLite String (Nullable JSJobInfo)
+
+wasJobReset :: SQLite -> JobId -> Effect Boolean
+wasJobReset db (JobId jobId) = do
+  info <- Uncurried.runEffectFn2 selectJobInfoImpl db jobId
+  pure $ maybe false (\job -> job.resetCount > 0) (toMaybe info)
 
 -- selectJobInfo :: SQLite -> JobId -> Effect (Either String (Maybe JobInfo))
 -- selectJobInfo db (JobId jobId) = do

@@ -1,7 +1,9 @@
 import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  HeadObjectCommand,
   ListObjectsCommand,
+  NotFound,
   PutObjectCommand,
   S3,
 } from "@aws-sdk/client-s3";
@@ -25,6 +27,16 @@ export const listObjectsImpl = async (s3, params, abortSignal) => {
 
 export const putObjectImpl = (s3, params, abortSignal) =>
   s3.send(new PutObjectCommand(params), { abortSignal });
+
+export const objectExistsImpl = async (s3, params, abortSignal) => {
+  try {
+    await s3.send(new HeadObjectCommand(params), { abortSignal });
+    return true;
+  } catch (error) {
+    if (error instanceof NotFound && error.$metadata.httpStatusCode === 404) return false;
+    throw error;
+  }
+};
 
 export const deleteObjectImpl = (s3, params, abortSignal) =>
   s3.send(new DeleteObjectCommand(params), { abortSignal });

@@ -46,8 +46,7 @@ spec = do
         disk = Cache.fs dir :: Cache Count Int
         cache = Cache.layered front disk
         key = Count "foo/bar @1"
-        path = Path.concat [ dir, "foo_bar__%241" ]
-      FS.Aff.writeTextFile UTF8 path "17"
+      runBaseEffects (Cache.put disk key 17)
       runBaseEffects (Cache.get cache key) >>= Assert.shouldEqual (Just 17)
       runBaseEffects (Cache.delete disk key)
       runBaseEffects (Cache.get cache key) >>= Assert.shouldEqual (Just 17)
@@ -57,6 +56,14 @@ spec = do
       runBaseEffects (Cache.delete cache key)
       runBaseEffects (Cache.get cache key) >>= Assert.shouldEqual Nothing
       FS.Aff.readdir dir >>= Assert.shouldEqual []
+
+  Spec.it "keeps dynamic names separate from legacy entries and tarballs" do
+    Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do
+      let disk = Cache.fs dir :: Cache Count Int
+      let keys = [ "a/b", "a_b", "a b", "a__b", "a@b", "a$b", "..", "", "effect-4.0.0" ]
+      forWithIndex_ keys \i key -> runBaseEffects (Cache.put disk (Count key) i)
+      forWithIndex_ keys \i key -> runBaseEffects (Cache.get disk (Count key)) >>= Assert.shouldEqual (Just i)
+      FS.Aff.readTextFile UTF8 (Path.concat [ dir, "effect-4.0.0" ]) >>= Assert.shouldEqual "8\n"
 
   Spec.it "evicts invalid JSON and values of the wrong type without losing other entries" do
     Aff.bracket Tmp.mkTmpDir FS.Extra.remove \dir -> do

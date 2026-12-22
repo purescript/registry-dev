@@ -28,15 +28,14 @@ import Registry.App.Prelude
 import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Codec.JSON as CJ
 import Data.Map as Map
-import Data.Maybe as Maybe
 import Data.String as String
+import Data.String.CodeUnits as CodeUnits
 import Data.Symbol (class IsSymbol)
 import Effect.Aff as Aff
 import Effect.Ref as Ref
 import Iris.Effect (class Has)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
-import JSURI as JSURI
 import Node.FS.Aff as FS.Aff
 import Node.Path as Path
 import Prim.Row as Row
@@ -44,6 +43,7 @@ import Record as Record
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
+import Registry.Sha256 as Sha256
 
 class CacheKey :: Type -> Type -> Constraint
 class CacheKey key value | key -> value where
@@ -132,7 +132,7 @@ buffer = { read: map Right <<< FS.Aff.readFile, write: FS.Aff.writeFile }
 fs :: forall key value. FsEncodable key value => FilePath -> Cache key value
 fs dir = Cache
   { get: \key -> do
-      let path = cachePath dir (keyId key)
+      path <- cachePath dir (keyId key)
       Iris.fromAff (Aff.attempt (format.read path)) >>= case _ of
         Left _ -> pure Nothing
         Right (Right value) -> pure (Just value)
@@ -141,11 +141,11 @@ fs dir = Cache
           deletePath path
           pure Nothing
   , put: \key value -> do
-      let path = cachePath dir (keyId key)
+      path <- cachePath dir (keyId key)
       Iris.fromAff (Aff.attempt (format.write path value)) >>= case _ of
         Left err -> Log.warn $ "Failed to write cache entry at " <> path <> ": " <> Aff.message err
         Right _ -> pure unit
-  , delete: \key -> deletePath (cachePath dir (keyId key))
+  , delete: \key -> cachePath dir (keyId key) >>= deletePath
   }
   where
   format = encoding (Proxy :: Proxy key)
@@ -155,12 +155,14 @@ deletePath path = Iris.fromAff (Aff.attempt (FS.Aff.unlink path)) >>= case _ of
   Left err -> Log.warn $ "Failed to delete cache entry at " <> path <> ": " <> Aff.message err
   Right _ -> Log.debug $ "Deleted cache entry at " <> path
 
-cachePath :: FilePath -> String -> FilePath
+-- Simple names include the tarballs read by VerifyIntegrity --local. The old
+-- encoder never emitted a literal @, so dynamic keys cannot hit legacy files.
+cachePath :: forall s e. FilePath -> String -> Eff s e FilePath
 cachePath dir key = do
-  let
-    filename = Maybe.maybe' (\_ -> unsafeCrashWith ("Unable to encode " <> key <> " as a safe file path.")) identity
-      $ JSURI.encodeURIComponent
-      $ String.replaceAll (String.Pattern "@") (String.Replacement "$")
-      $ String.replaceAll (String.Pattern "/") (String.Replacement "_")
-      $ String.replaceAll (String.Pattern " ") (String.Replacement "__") key
-  Path.concat [ dir, filename ]
+  let simple c = c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.'
+  if key /= "" && key /= "." && key /= ".." && CodeUnits.length key <= 255 && all simple (CodeUnits.toCharArray key) then
+    pure $ Path.concat [ dir, key ]
+  else do
+    digest <- Eff.liftEffect $ Sha256.hashString (stringifyJson CJ.string key)
+    let filename = String.replaceAll (String.Pattern "/") (String.Replacement "_") (Sha256.print digest)
+    pure $ Path.concat [ dir, "v2@" <> filename ]

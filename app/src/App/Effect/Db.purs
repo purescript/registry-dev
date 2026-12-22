@@ -19,6 +19,7 @@ module Registry.App.Effect.Db
   , selectTransferJob
   , selectUnpublishJob
   , startJob
+  , wasJobReset
   ) where
 
 import Registry.App.Prelude
@@ -80,6 +81,9 @@ finishJob jobId finishedAt result = execute \db -> case result of
 
 resetIncompleteJobs :: forall s e. Has Db s => Eff s e (Array JobId)
 resetIncompleteJobs = execute SQLite.resetIncompleteJobs
+
+wasJobReset :: forall s e. Has Db s => JobId -> Eff s e Boolean
+wasJobReset jobId = execute (SQLite.wasJobReset _ jobId)
 
 selectNextPublishJob :: forall s. Has Db s => Eff s String (Maybe PublishJobDetails)
 selectNextPublishJob = query SQLite.selectNextPublishJob
