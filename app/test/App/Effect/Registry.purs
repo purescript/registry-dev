@@ -78,6 +78,88 @@ spec = do
           pure { before, inserted, removed, blocked: not (isRight blocked), remaining: ManifestIndex.toArray remaining }
       Assert.shouldEqualRight { before: [], inserted: [ effect ], removed: [], blocked: true, remaining: [ unsafeManifest "prelude" "5.0.0" [] ] } result
 
+  Spec.it "only commits or pushes the requested manifest removal, even after an interrupted unpublish" do
+    Aff.bracket Tmp.mkTmpDir FS.Extra.remove \tmp -> do
+      let
+        dir = Path.concat [ tmp, "registry-index" ]
+        remote = Path.concat [ tmp, "upstream.git" ]
+        git args = Git.gitCLI args (Just dir) >>= either (Aff.throwError <<< Aff.error) pure
+        upstream args = git ([ "--git-dir", remote ] <> args)
+        prelude = unsafePackageName "prelude"
+        effect = unsafePackageName "effect"
+        version = unsafeVersion "6.0.1"
+        old = unsafeVersion "5.0.0"
+        dependent = unsafeVersion "4.0.0"
+        preludePath = ManifestIndex.packageEntryFilePath prelude
+        effectPath = ManifestIndex.packageEntryFilePath effect
+        remove name release = ManifestIndex.removeFromEntryFile dir name release >>= Assert.shouldEqualRight unit
+        token = Octokit.GitHubToken "fixture"
+        committer = Git.pacchettibottiCommitter token
+        repos = Registry.defaultRepos { manifestIndex = { owner: "test", repo: "fixture" } }
+        Git.AuthOrigin url = Git.mkAuthOrigin repos.manifestIndex committer
+        githubApiUrl = "http://127.0.0.1"
+      for_
+        [ unsafeManifest "prelude" "5.0.0" []
+        , unsafeManifest "prelude" "6.0.1" []
+        , unsafeManifest "effect" "4.0.0" [ Tuple "prelude" ">=6.0.0 <7.0.0" ]
+        ]
+        \manifest -> ManifestIndex.insertIntoEntryFile dir manifest >>= Assert.shouldEqualRight unit
+      for_
+        [ [ "init", "-b", "main" ]
+        , [ "init", "--bare", "-b", "main", remote ]
+        , [ "config", "user.name", "Fixture" ]
+        , [ "config", "user.email", "fixture@example.com" ]
+        , [ "config", "protocol.https.allow", "never" ]
+        , [ "config", "url." <> remote <> ".insteadOf", url ]
+        , [ "remote", "add", "origin", remote ]
+        , [ "add", "." ]
+        , [ "commit", "-m", "Initial manifests" ]
+        , [ "push", "-u", "origin", "main" ]
+        ]
+        (void <<< git)
+      initial <- upstream [ "rev-parse", "HEAD" ]
+      debouncer <- Registry.newDebouncer
+      cacheRef <- Registry.newCacheRef
+      ref <- GitHub.newCacheRef
+      octokit <- Octokit.newOctokit token githubApiUrl
+      let
+        env = { jobId: Nothing, repos, workdir: tmp, pull: Git.ForceClean, write: CommitAs committer, debouncer, cacheRef }
+        logger = mempty :: Log
+        run name release = Iris.toAff do
+          reader <- Eff.provide (Environment.singleton logger) (Registry.liveRead env)
+          github <- Eff.provide (Environment.singleton logger) (GitHub.live { ref, cache: tmp, octokit, githubApiUrl })
+          writer <- Eff.provide (reader & github & logger) (Registry.liveWrite env)
+          Eff.provide (Environment.singleton writer) (Registry.deleteManifest name release)
+        blocked = do
+          before <- git [ "status", "--porcelain" ]
+          run prelude version >>= Assert.shouldEqual (Left "Cannot remove prelude@6.0.1 with unrelated local changes.")
+          git [ "status", "--porcelain" ] >>= Assert.shouldEqual before
+          upstream [ "rev-parse", "HEAD" ] >>= Assert.shouldEqual initial
+
+      -- The upstream still needs prelude, even if the dependent is missing locally.
+      remove effect dependent
+      blocked
+      remove prelude version
+      blocked
+      void $ git [ "add", effectPath ]
+      blocked
+      void $ git [ "restore", "--", preludePath ]
+      blocked
+      void $ git [ "commit", "-m", "Remove effect" ]
+      blocked
+
+      -- Recover a pending push, an unstaged rewrite and a staged file deletion.
+      run effect dependent >>= Assert.shouldEqualRight unit
+      upstream [ "ls-tree", "-r", "--name-only", "HEAD" ] >>= Assert.shouldEqual preludePath
+      remove prelude version
+      run prelude old >>= Assert.shouldEqual (Left "Cannot remove prelude@5.0.0 with unrelated local changes.")
+      run prelude version >>= Assert.shouldEqualRight unit
+      remaining <- upstream [ "show", "HEAD:" <> preludePath ]
+      Assert.shouldEqualRight (unsafeNonEmptyArray [ unsafeManifest "prelude" "5.0.0" [] ]) (ManifestIndex.parseEntry remaining)
+      void $ git [ "rm", preludePath ]
+      run prelude old >>= Assert.shouldEqualRight unit
+      upstream [ "ls-tree", "-r", "--name-only", "HEAD" ] >>= Assert.shouldEqual ""
+
   -- A single-package read must not seed the cache with a singleton map that
   -- readAllMetadata would mistake for the complete set.
   Spec.it "readMetadata does not poison AllMetadata cache for readAllMetadata" do

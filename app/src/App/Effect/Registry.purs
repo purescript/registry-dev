@@ -46,6 +46,7 @@ import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Map as Map
 import Data.Set as Set
+import Data.Set.NonEmpty as NonEmptySet
 import Data.String as String
 import Data.Time.Duration as Duration
 import Effect.Aff as Aff
@@ -444,6 +445,8 @@ liveRead env = do
             Log.debug $ "Successfully read package set " <> printed
             pure $ Just set
 
+data RemovalState = CleanIndex | PendingCommit | PendingPush
+
 -- | Write resources to disk and optionally commit and push to the upstream.
 liveWrite :: forall s e. Has (RegistryRead & GitHub & Log) s => RegistryEnv -> Eff s e RegistryWrite
 liveWrite env = do
@@ -481,16 +484,28 @@ liveWrite env = do
   removeManifest name version = do
     let formatted = formatPackageVersion name version
     Log.info $ "Deleting manifest for " <> formatted
+    -- A different job may have removed a dependant locally without committing
+    -- it. Never validate against that tree or include its staged edits in ours.
+    state <- case env.write of
+      ReadOnly -> pure CleanIndex
+      CommitAs _ -> do
+        _ <- pull (env { pull = Git.OnlyClean }) ManifestIndexRepo
+        checkPendingRemoval name version
     -- A failed commit or push can leave the checkout ahead of our cache.
     Cache.delete cache manifestsKey
     index <- readAllManifests
     -- On a resumed unpublish the entry file may be gone, or its only
     -- remaining version may be a different release.
-    case ManifestIndex.lookup name version index of
-      Nothing -> case env.write of
-        ReadOnly -> pure unit
-        CommitAs _ -> resumeManifestRemoval index name version
-      Just _ -> case ManifestIndex.delete ManifestIndex.ConsiderRanges name version index of
+    case state, ManifestIndex.lookup name version index of
+      PendingCommit, Nothing -> do
+        -- git add cannot name a file whose deletion is already staged.
+        let path = ManifestIndex.packageEntryFilePath name
+        void $ Git.withGit (repoPath env ManifestIndexRepo) [ "restore", "--staged", "--", path ] identity
+        void $ commit (CommitManifestEntry name) ("Remove manifest entry for " <> formatted)
+        void $ push ManifestIndexRepo
+      PendingPush, Nothing -> void $ push ManifestIndexRepo
+      CleanIndex, Nothing -> pure unit
+      CleanIndex, Just _ -> case ManifestIndex.delete ManifestIndex.ConsiderRanges name version index of
         Left error ->
           Eff.fail $ Array.fold
             [ "Can't delete " <> formatted <> " from manifest index because it would produce unsatisfied dependencies:"
@@ -505,36 +520,37 @@ liveWrite env = do
             Git.NoChange -> Log.info "Did not commit manifest because it already didn't exist."
             Git.Changed -> Log.info "Wrote and committed manifest."
           Eff.liftEffect (ManifestSnapshot.fromIndex updated) >>= Cache.put cache manifestsKey
+      _, Just _ -> Eff.fail $ "The manifest index changed while resuming removal of " <> formatted
 
-  resumeManifestRemoval index name version = do
+  checkPendingRemoval name version = do
     let
       dir = repoPath env ManifestIndexRepo
       path = ManifestIndex.packageEntryFilePath name
       formatted = formatPackageVersion name version
       git args = Git.withGit dir args (append ("Could not verify removal of " <> formatted <> ": "))
-      unrelated = Eff.fail $ "Cannot resume removal of " <> formatted <> " with unrelated local changes."
+      unrelated = "Cannot remove " <> formatted <> " with unrelated local changes."
+      verify state = do
+        changed <- git [ "diff", "--name-status", "--no-renames", "@{upstream}" ]
+        unless (changed == "D\t" <> path || changed == "M\t" <> path) $ Eff.fail unrelated
+        upstream <- git [ "show", "@{upstream}:" <> path ]
+        entries <- either Eff.fail pure (ManifestIndex.parseEntry upstream)
+        let removed (Manifest m) = m.name == name && m.version == version
+        unless (any removed entries) $ Eff.fail unrelated
+        case NonEmptySet.fromFoldable (NonEmptyArray.filter (not <<< removed) entries) of
+          Nothing -> unless (changed == "D\t" <> path) $ Eff.fail unrelated
+          Just remaining -> do
+            summary <- git [ "diff", "--summary", "@{upstream}" ]
+            unless (String.null summary) $ Eff.fail unrelated
+            local <- Iris.fromAff $ FS.Aff.readTextFile UTF8 (Path.concat [ dir, path ])
+            unless (local == ManifestIndex.printEntry remaining) $ Eff.fail unrelated
+        pure state
     { status, dirty } <- Git.gitStatus dir
-    changed <- git [ "diff", "--name-only", "@{upstream}", "--", path ]
-    unless (String.null changed) do
-      upstream <- git [ "show", "@{upstream}:" <> path ]
-      entries <- either Eff.fail pure (ManifestIndex.parseEntry upstream)
-      let
-        removed (Manifest m) = m.name == name && m.version == version
-        remaining = Array.fromFoldable $ Map.values $ fromMaybe Map.empty $ Map.lookup name (ManifestIndex.toMap index)
-      unless (any removed entries && NonEmptyArray.filter (not <<< removed) entries == remaining) unrelated
-      case status of
-        Git.Current -> do
-          staged <- git [ "diff", "--cached", "--name-only" ]
-          unless (String.null staged) do
-            unless (staged == path) unrelated
-            -- git add cannot name a file whose deletion is already staged.
-            void $ git [ "restore", "--staged", "--", path ]
-          void $ commit (CommitManifestEntry name) ("Remove manifest entry for " <> formatted)
-        Git.Ahead 1 | isNothing dirty -> do
-          pending <- git [ "diff", "--name-only", "@{upstream}", "HEAD" ]
-          unless (pending == path) unrelated
-        _ -> unrelated
-      void $ push ManifestIndexRepo
+    case status, map NonEmptyArray.toArray dirty of
+      Git.Current, Nothing -> pure CleanIndex
+      Git.Current, Just [ line ] | Array.elem line (map (_ <> path) [ " D ", "D  ", " M ", "M  " ]) -> verify PendingCommit
+      Git.Ahead 1, Nothing -> verify PendingPush
+      Git.Behind _, _ -> Eff.fail $ "Cannot remove " <> formatted <> " before pulling the latest manifest index."
+      _, _ -> Eff.fail unrelated
 
   saveMetadata name metadata = do
     let printedName = PackageName.print name
