@@ -165,7 +165,9 @@ nix flake update purescript-overlay
 nix develop --command purs --version
 ```
 
-Update the expected compiler list in [`app/test/App/CLI/PursVersions.purs`](./app/test/App/CLI/PursVersions.purs), then verify with `nix flake check`. The workspace compiler is pinned separately in [`nix/iris.nix`](./nix/iris.nix).
+Update the expected compiler list in [`app/test/App/CLI/PursVersions.purs`](./app/test/App/CLI/PursVersions.purs), then verify with `nix flake check`.
+
+The `iris` flake input pins the workspace compiler separately. [Our Nix build](./nix/iris.nix) patches Iris so `-p` compiles tests only for the selected package. When updating Iris, check whether `iris build -p registry-dashboard` and `iris test -p registry-app` work without the patch.
 
 Deploying the updated server is normally enough to start the registry-wide compiler matrix rollout. On server startup, the job executor checks whether the newest compiler known to `purs-versions` is missing from the latest `prelude` metadata; if so, it enqueues matrix jobs for packages without dependencies, and those jobs cascade through the rest of the registry.
 
@@ -190,11 +192,10 @@ nix flake check -L
 
 ### Solver Benchmarks
 
-Build the whole workspace first. With `-p registry-scripts`, this Iris release includes tests from other workspace packages without their test dependencies.
+Run the local Minibench workloads with:
 
 ```sh
-iris build
-node --input-type=module -e 'import { main } from "./output/Registry.Scripts.BenchSolver/index.js"; main()' bench-solver --samples 40 > before.json
+iris run -p registry-scripts --main Registry.Scripts.BenchSolver -- --samples 40 > before.json
 ```
 
 Use `--baseline before.json` to check identical resolutions and diagnostics, and `--case NAME` to filter workloads.
@@ -304,7 +305,7 @@ For iterative development with live rebuild and a local dev server:
 npm run dashboard:dev
 ```
 
-This builds the dashboard and starts esbuild at `http://localhost:8000`. Run `iris watch` in another terminal to recompile PureScript edits. esbuild watches the generated JavaScript and rebuilds `app.js`.
+This builds the dashboard and starts esbuild at `http://localhost:8000`. Run `iris watch -p registry-dashboard` in another terminal to recompile PureScript edits. esbuild watches the generated JavaScript and rebuilds `app.js`.
 
 The API base URL is hardcoded in `dashboard/src/Dashboard/API.purs` (`defaultConfig`) to the production registry URL. The server includes CORS headers with `Access-Control-Allow-Origin: *`, so cross-origin requests from the dashboard work without any additional configuration.
 

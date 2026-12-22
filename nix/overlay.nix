@@ -7,6 +7,7 @@
 #   - Scripts (in ./scripts): CLI utilities that depend on the app code
 #   - Iris compiles the workspace once. Each executable bundles its own entry point.
 {
+  iris,
   spagoSrc,
   npmSrc,
 }:
@@ -101,7 +102,10 @@ let
     };
 in
 {
-  iris = prev.callPackage ./iris.nix { };
+  iris = import ./iris.nix {
+    inherit iris;
+    pkgs = prev;
+  };
 
   # Iris calls Spago to fetch dependencies from the cache prepared by mkSpagoDerivation.
   registry-spago-lock = prev.mkSpagoDerivation {

@@ -9,6 +9,6 @@
   ],
   "scripts": {
     "dashboard:dev": "npm run dashboard:build -- --watch=forever --servedir=dashboard",
-    "dashboard:build": "iris build && esbuild dashboard/entry.js --bundle --platform=browser --outfile=dashboard/app.js"
+    "dashboard:build": "iris build -p registry-dashboard && esbuild dashboard/entry.js --bundle --platform=browser --outfile=dashboard/app.js"
   }
 }

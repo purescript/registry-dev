@@ -5,6 +5,9 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
     flake-utils.url = "github:numtide/flake-utils";
 
+    iris.url = "github:purefunctor/purescript-iris";
+    iris.inputs.nixpkgs.follows = "nixpkgs";
+
     purescript-overlay.url = "github:thomashoneyman/purescript-overlay";
     purescript-overlay.inputs.nixpkgs.follows = "nixpkgs";
 
@@ -18,6 +21,7 @@
       self,
       nixpkgs,
       flake-utils,
+      iris,
       purescript-overlay,
       mkSpagoDerivation,
       ...
@@ -78,7 +82,7 @@
       };
 
       # Overlays
-      registry-overlay = import ./nix/overlay.nix { inherit spagoSrc npmSrc; };
+      registry-overlay = import ./nix/overlay.nix { inherit iris spagoSrc npmSrc; };
       overlays = [
         purescript-overlay.overlays.default
         mkSpagoDerivation.overlays.default
@@ -248,7 +252,7 @@
               jq
               dbmate
               sqlite
-              iris
+              pkgs.iris
               purs
               spago
               purs-tidy-unstable

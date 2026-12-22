@@ -50,6 +50,27 @@
         "type": "github"
       }
     },
+    "iris": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-overlay": "rust-overlay"
+      },
+      "locked": {
+        "lastModified": 1797857671,
+        "narHash": "sha256-Ff8gkLLnA/NtpNVULRYhCAdfnAK36j6E3gtN7ClzHJk=",
+        "owner": "purefunctor",
+        "repo": "purescript-iris",
+        "rev": "b4f3e201bc508368e68a85a84f26312e38def4e4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "purefunctor",
+        "repo": "purescript-iris",
+        "type": "github"
+      }
+    },
     "mkSpagoDerivation": {
       "inputs": {
         "flake-compat": "flake-compat",
@@ -148,9 +169,31 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "iris": "iris",
         "mkSpagoDerivation": "mkSpagoDerivation",
         "nixpkgs": "nixpkgs",
         "purescript-overlay": "purescript-overlay"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "iris",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1794911270,
+        "narHash": "sha256-wrtn0XCNjqWbuyDOcN5H+4EwgpmxWy22fAyX8e5Ttuk=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "49f68bf7cd35f3ef31fca584a22cf3d4e13f6fec",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
       }
     },
     "systems": {
