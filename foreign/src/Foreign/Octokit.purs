@@ -12,7 +12,6 @@ module Registry.Foreign.Octokit
   , GitHubRoute(..)
   , GitHubToken(..)
   , IssueNumber(..)
-  , JSArgs(..)
   , Octokit
   , RateLimit
   , Request
@@ -26,20 +25,15 @@ module Registry.Foreign.Octokit
   , getCommitDateRequest
   , getContentRequest
   , getRefCommitRequest
-  , githubApiErrorCodec
-  , githubErrorCodec
-  , isPermanentGitHubError
   , listCommitsSinceRequest
   , listTagsRequest
   , listTeamMembersRequest
   , CommitSha
   , newOctokit
-  , noArgs
   , printGitHubError
   , printGitHubRoute
   , rateLimitRequest
-  , request
-  , unsafeToJSArgs
+  , requestPage
   ) where
 
 import Prelude
@@ -53,7 +47,6 @@ import Data.Bifunctor (lmap)
 import Data.Codec as Codec
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Record as CJ.Record
-import Data.Codec.JSON.Variant as CJ.Variant
 import Data.DateTime (DateTime)
 import Data.DateTime.Instant (Instant)
 import Data.DateTime.Instant as Instant
@@ -69,11 +62,9 @@ import Data.Profunctor as Profunctor
 import Data.String as String
 import Data.String.Base64 as Base64
 import Data.Tuple (Tuple(..))
-import Data.Variant as Variant
 import Effect.Aff as Aff
-import Effect.Aff.Class (class MonadAff, liftAff)
 import Effect.Class (class MonadEffect, liftEffect)
-import Effect.Uncurried (EffectFn2, EffectFn7, runEffectFn2, runEffectFn7)
+import Effect.Uncurried (EffectFn2, EffectFn6, runEffectFn2, runEffectFn6)
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import JS.Fetch.AbortController (AbortSignal)
@@ -84,8 +75,6 @@ import JSON.Path as JSON.Path
 import Node.Path (FilePath)
 import Registry.Foreign.Abort as Abort
 import Registry.Internal.Codec as Internal.Codec
-import Type.Proxy (Proxy(..))
-import Unsafe.Coerce (unsafeCoerce)
 
 -- | A private GitHub API token
 newtype GitHubToken = GitHubToken String
@@ -226,17 +215,12 @@ getCommitDateRequest { address, commitSha } =
   , headers: Object.empty
   , args: noArgs
   , paginate: false
-  , codec: Profunctor.dimap toJsonRep fromJsonRep $ CJ.named "CommitData" $ CJ.Record.object
-      { data: CJ.named "Commit" $ CJ.Record.object
-          { committer: CJ.named "Commit.committer" $ CJ.Record.object
-              { date: Internal.Codec.iso8601DateTime
-              }
-          }
-      }
+  , codec: Profunctor.dimap toJsonRep fromJsonRep $ CJ.named "Commit" $ CJ.Record.object
+      { committer: CJ.Record.object { date: Internal.Codec.iso8601DateTime } }
   }
   where
-  toJsonRep date = { data: { committer: { date } } }
-  fromJsonRep = _.data.committer.date
+  toJsonRep date = { committer: { date } }
+  fromJsonRep = _.committer.date
 
 -- | Create a comment on an issue. Requires authentication.
 -- | https://github.com/octokit/plugin-rest-endpoint-methods.js/blob/v5.16.0/docs/issues/createComment.md
@@ -244,7 +228,7 @@ createCommentRequest :: { address :: Address, issue :: IssueNumber, body :: Stri
 createCommentRequest { address, issue: IssueNumber issue, body } =
   { route: GitHubRoute POST [ "repos", address.owner, address.repo, "issues", Int.toStringAs Int.decimal issue, "comments" ] Map.empty
   , headers: Object.empty
-  , args: unsafeToJSArgs { body }
+  , args: Object.singleton "body" body
   , paginate: false
   , codec: Codec.codec' (\_ -> pure unit) (CJ.encode CJ.null)
   }
@@ -255,7 +239,7 @@ closeIssueRequest :: { address :: Address, issue :: IssueNumber } -> Request Uni
 closeIssueRequest { address, issue: IssueNumber issue } =
   { route: GitHubRoute PATCH [ "repos", address.owner, address.repo, "issues", Int.toStringAs Int.decimal issue ] Map.empty
   , headers: Object.empty
-  , args: unsafeToJSArgs { state: "closed" }
+  , args: Object.singleton "state" "closed"
   , paginate: false
   , codec: Codec.codec' (\_ -> pure unit) (CJ.encode CJ.null)
   }
@@ -308,93 +292,58 @@ printGitHubRoute (GitHubRoute method segments params) = show method <> " " <> pr
     0 -> ""
     _ -> append "?" $ String.joinWith "&" $ map (\(Tuple key val) -> key <> "=" <> val) $ Map.toUnfoldable params
 
--- | An opaque type for PureScript types we want to pass directly to JavaScript
--- | through the FFI. Should only be used with JavaScript-compatible types for
--- | the sake of setting headers.
-data JSArgs
-
--- | Coerce a record to a JSArgs opaque type.
-unsafeToJSArgs :: forall a. Record a -> JSArgs
-unsafeToJSArgs = unsafeCoerce
-
-noArgs :: JSArgs
-noArgs = unsafeToJSArgs {}
+noArgs :: Object String
+noArgs = Object.empty
 
 type Request a =
   { route :: GitHubRoute
   , headers :: Object String
-  , args :: JSArgs
+  , args :: Object String
   , paginate :: Boolean
   , codec :: CJ.Codec a
   }
 
-foreign import requestImpl :: forall r. EffectFn7 Octokit String (Object String) JSArgs AbortSignal (Object JSON -> r) (JSON -> r) (Promise r)
-foreign import paginateImpl :: forall r. EffectFn7 Octokit String (Object String) JSArgs AbortSignal (Object JSON -> r) (JSON -> r) (Promise r)
+type Page a = { value :: a, more :: Boolean }
 
--- | Make a request to the GitHub API
---
--- TODO: We ought to pull off the 'etag' from the response headers, because we
--- can then send it with a 'If-None-Match' header for conditional requests.
-request :: forall m a. MonadAff m => Octokit -> Request a -> m (Either GitHubError a)
-request octokit { route, headers, args, paginate, codec } = do
-  result <- liftAff $ Abort.withSignal \signal -> Promise.toAffE $
-    runEffectFn7 (if paginate then paginateImpl else requestImpl) octokit (printGitHubRoute route) headers args signal Left Right
-  pure $ case result of
-    Left githubError -> case decodeGitHubAPIError githubError of
-      Left decodeError -> Left $ UnexpectedError decodeError
-      Right decoded -> Left $ APIError decoded
-    Right json -> case CJ.decode codec json of
-      Left decodeError -> Left $ DecodeError $ CJ.DecodeError.print decodeError
-      Right parsed -> Right parsed
-  where
-  decodeGitHubAPIError :: Object JSON -> Either String GitHubAPIError
-  decodeGitHubAPIError object = lmap CJ.DecodeError.print do
-    let jObject = JSON.Object.fromFoldableWithIndex object
-    statusCode <- atKey "status" CJ.int jObject
-    message <- case statusCode of
-      304 -> pure ""
-      _ -> atKey "response" CJ.jobject jObject >>= atKey "data" CJ.jobject >>= atKey "message" CJ.string
-    pure { statusCode, message }
+foreign import requestImpl
+  :: forall r
+   . EffectFn6 Octokit String
+       { headers :: Object String, args :: Object String, paginate :: Boolean, page :: Int }
+       AbortSignal
+       ({ statusCode :: Int, message :: String, limited :: Boolean } -> r)
+       (Page JSON -> r)
+       (Promise r)
+
+requestPage :: forall a. Octokit -> Request a -> Int -> Aff.Aff (Either GitHubError (Page a))
+requestPage octokit { route, headers, args, paginate, codec } page = do
+  result <- Abort.withSignal \signal -> Promise.toAffE $
+    runEffectFn6 requestImpl octokit (printGitHubRoute route) { headers, args, paginate, page } signal Left Right
+  pure case result of
+    Left { statusCode: 0, message } -> Left $ UnexpectedError message
+    Left { statusCode, message, limited } -> Left $ (if limited then RateLimited else APIError) { statusCode, message }
+    Right { value, more } -> do
+      parsed <- lmap (DecodeError <<< CJ.DecodeError.print) $ CJ.decode codec value
+      pure { value: parsed, more }
 
 type GitHubAPIError =
   { statusCode :: Int
   , message :: String
   }
 
-githubApiErrorCodec :: CJ.Codec GitHubAPIError
-githubApiErrorCodec = CJ.named "GitHubAPIError" $ CJ.Record.object
-  { statusCode: CJ.int
-  , message: CJ.string
-  }
-
 data GitHubError
   = UnexpectedError String
   | APIError GitHubAPIError
+  | RateLimited GitHubAPIError
+  | RequestTimeout String
   | DecodeError String
 
 derive instance Eq GitHubError
 derive instance Ord GitHubError
 
-githubErrorCodec :: CJ.Codec GitHubError
-githubErrorCodec = Profunctor.dimap toVariant fromVariant $ CJ.Variant.variantMatch
-  { unexpectedError: Right CJ.string
-  , apiError: Right githubApiErrorCodec
-  , decodeError: Right CJ.string
-  }
-  where
-  toVariant = case _ of
-    UnexpectedError error -> Variant.inj (Proxy :: _ "unexpectedError") error
-    APIError error -> Variant.inj (Proxy :: _ "apiError") error
-    DecodeError error -> Variant.inj (Proxy :: _ "decodeError") error
-
-  fromVariant = Variant.match
-    { unexpectedError: UnexpectedError
-    , apiError: APIError
-    , decodeError: DecodeError
-    }
-
 printGitHubError :: GitHubError -> String
 printGitHubError = case _ of
+  RequestTimeout route -> "GitHub request timed out: " <> route
+  RateLimited err -> "GitHub rate limit (" <> show err.statusCode <> "): " <> err.message
   UnexpectedError message -> Array.fold
     [ "Unexpected error: "
     , message
@@ -409,25 +358,6 @@ printGitHubError = case _ of
     [ "Decoding error: "
     , error
     ]
-
--- | Returns true if the error represents a permanent failure that is safe to
--- | cache across runs. Transient errors (rate limits, network issues, server
--- | errors) return false and should be retried.
--- |
--- | Permanent errors:
--- | - 404 Not Found: Resource doesn't exist at this ref/path
--- | - DecodeError: Content exists but is malformed (immutable at a given tag)
--- |
--- | Transient errors (should NOT be cached):
--- | - UnexpectedError: Network issues, DNS, TLS problems
--- | - 401/403: Auth or rate limit issues
--- | - 5xx: Server-side problems
--- | - Any other status codes
-isPermanentGitHubError :: GitHubError -> Boolean
-isPermanentGitHubError = case _ of
-  APIError { statusCode: 404 } -> true
-  DecodeError _ -> true
-  _ -> false
 
 atKey :: forall a. String -> CJ.Codec a -> JSON.JObject -> Either CJ.DecodeError a
 atKey key codec object =

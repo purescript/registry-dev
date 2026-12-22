@@ -338,25 +338,27 @@ let
     {
       request = {
         method = "GET";
-        url = "/repos/purescript/package-sets/tags";
+        url = "/repos/purescript/package-sets/tags?per_page=100";
       };
       response = {
         status = 200;
         headers."Content-Type" = "application/json";
-        jsonBody = {
-          name = "psc-0.15.10-20230105";
-          commit = {
-            sha = "090897c992b2b310b1456506308db789672adac1";
-            url = "https://api.github.com/repos/purescript/package-sets/commits/090897c992b2b310b1456506308db789672adac1";
-          };
-        };
+        jsonBody = [
+          {
+            name = "psc-0.15.10-20230105";
+            commit = {
+              sha = "090897c992b2b310b1456506308db789672adac1";
+              url = "https://api.github.com/repos/purescript/package-sets/commits/090897c992b2b310b1456506308db789672adac1";
+            };
+          }
+        ];
       };
     }
     # Tags for prelude package (only v6.0.1 which is already published)
     {
       request = {
         method = "GET";
-        url = "/repos/purescript/purescript-prelude/tags";
+        url = "/repos/purescript/purescript-prelude/tags?per_page=100";
       };
       response = {
         status = 200;
@@ -388,7 +390,7 @@ let
     {
       request = {
         method = "GET";
-        url = "/repos/purescript/purescript-effect/tags";
+        url = "/repos/purescript/purescript-effect/tags?per_page=100";
       };
       response = {
         status = 200;
@@ -444,7 +446,7 @@ let
     {
       request = {
         method = "GET";
-        url = "/repos/purescript/purescript-type-equality/tags";
+        url = "/repos/purescript/purescript-type-equality/tags?per_page=100";
       };
       response = {
         status = 200;

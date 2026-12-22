@@ -261,18 +261,20 @@ services.wiremock-github-api = {
     {
       request = {
         method = "GET";
-        url = "/repos/purescript/package-sets/tags";
+        url = "/repos/purescript/package-sets/tags?per_page=100";
       };
       response = {
         status = 200;
         headers."Content-Type" = "application/json";
-        jsonBody = {
-          name = "psc-0.15.10-20230105";
-          commit = {
-            sha = "090897c992b2b310b1456506308db789672adac1";
-            url = "https://api.github.com/repos/purescript/package-sets/commits/090897c992b2b310b1456506308db789672adac1";
-          };
-        };
+        jsonBody = [
+          {
+            name = "psc-0.15.10-20230105";
+            commit = {
+              sha = "090897c992b2b310b1456506308db789672adac1";
+              url = "https://api.github.com/repos/purescript/package-sets/commits/090897c992b2b310b1456506308db789672adac1";
+            };
+          }
+        ];
       };
     }
   ];

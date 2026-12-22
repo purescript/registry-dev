@@ -17,14 +17,12 @@ module Registry.App.Effect.GitHub
 import Registry.App.Prelude hiding (Location(..))
 
 import Codec.JSON.DecodeError as CJ.DecodeError
+import Data.Array as Array
 import Data.Codec.JSON as CJ
-import Data.Codec.JSON.Common as CJ.Common
 import Data.Codec.JSON.Record as CJ.Record
 import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
-import Data.HTTP.Method (Method(..))
 import Data.Time.Duration as Duration
-import Foreign.Object as Object
 import Iris.Effect (class Has, None)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
@@ -83,18 +81,17 @@ getRefCommit address ref = Eff.call \(GitHub ops) -> ops.getRefCommit address re
 getCommitDate :: forall s. Has GitHub s => Address -> String -> Eff s GitHubError DateTime
 getCommitDate address commitSha = Eff.call \(GitHub ops) -> ops.getCommitDate address commitSha
 
-type RequestResult = { modified :: DateTime, etag :: Maybe String, response :: JSON }
+type RequestResult = { modified :: DateTime, response :: JSON }
 
 newtype RequestKey = RequestKey GitHubRoute
-newtype CacheRef = CacheRef (Cache RequestKey (Either GitHubError RequestResult))
+newtype CacheRef = CacheRef (Cache RequestKey RequestResult)
 
-instance CacheKey RequestKey (Either GitHubError RequestResult) where
+instance CacheKey RequestKey RequestResult where
   keyId (RequestKey route) = "Request__" <> Octokit.printGitHubRoute route
 
-instance FsEncodable RequestKey (Either GitHubError RequestResult) where
-  encoding _ = Cache.json $ CJ.Common.either Octokit.githubErrorCodec $ CJ.named "RequestResult" $ CJ.Record.object
-    { etag: CJ.Common.maybe CJ.string
-    , modified: Internal.Codec.iso8601DateTime
+instance FsEncodable RequestKey RequestResult where
+  encoding _ = Cache.json $ CJ.named "RequestResult" $ CJ.Record.object
+    { modified: Internal.Codec.iso8601DateTime
     , response: CJ.json
     }
 
@@ -114,16 +111,16 @@ live env = do
   pure $ GitHub
     { listTags: \address -> Eff.provide services do
         Log.debug $ "Listing tags for " <> address.owner <> "/" <> address.repo
-        request env (Octokit.listTagsRequest address)
+        cached env (list env) (Octokit.listTagsRequest address)
     , listCommitsSince: \address since -> Eff.provide services do
         Log.debug $ "Listing commits since " <> Internal.Codec.formatIso8601 since <> " for " <> address.owner <> "/" <> address.repo
-        map _.sha <$> request env (Octokit.listCommitsSinceRequest { address, since })
+        map _.sha <$> cached env (list env) (Octokit.listCommitsSinceRequest { address, since })
     , listTeamMembers: \team -> Eff.provide services do
         Log.debug $ "Listing members of team " <> team.org <> "/" <> team.team
-        map _.login <$> request env (Octokit.listTeamMembersRequest team)
+        map _.login <$> list env (Octokit.listTeamMembersRequest team)
     , getContent: \address (RawVersion ref) path -> Eff.provide services do
         Log.debug $ "Fetching content from " <> address.owner <> "/" <> address.repo <> " at ref " <> ref <> " at path " <> path
-        result <- request env (Octokit.getContentRequest { address, ref, path })
+        result <- cached env (get env) (Octokit.getContentRequest { address, ref, path })
         case Octokit.decodeBase64Content result of
           Left base64Error -> do
             Log.debug $ "Failed to decode base64-encoded file: " <> base64Error
@@ -131,94 +128,52 @@ live env = do
           Right decoded -> pure decoded
     , getRefCommit: \address (RawVersion ref) -> Eff.provide services do
         Log.debug $ "Fetching commit associated with ref " <> ref <> " on repository " <> address.owner <> "/" <> address.repo
-        request env (Octokit.getRefCommitRequest { address, ref })
+        cached env (get env) (Octokit.getRefCommitRequest { address, ref })
     , getCommitDate: \address commitSha -> Eff.provide services do
         Log.debug $ "Fetching commit date associated with commit sha " <> commitSha <> " on repository " <> address.owner <> "/" <> address.repo
-        request env (Octokit.getCommitDateRequest { address, commitSha })
+        cached env (get env) (Octokit.getCommitDateRequest { address, commitSha })
     }
 
--- | Cache GET requests in memory with the filesystem as a fallback.
-request :: forall s a. Has Log s => GitHubEnv -> Request a -> Eff s GitHubError a
-request env@{ ref: CacheRef memory } githubRequest@{ route: route@(GitHubRoute method _ _), codec } = do
-  let printedRoute = Octokit.printGitHubRoute route
-  case method of
-    GET | route /= Octokit.rateLimitRequest.route -> do
-      now <- Eff.liftEffect nowUTC
-      let
-        cache = Cache.layered memory (Cache.fs env.cache)
-        key = RequestKey route
-        delete = Cache.delete cache key
-        store result = do
-          let entry = result <#> \response -> { modified: now, etag: Nothing, response: CJ.encode codec response }
-          Cache.put cache key entry
-          either Eff.fail pure result
-        fetch = Eff.attempt (requestWithBackoff env githubRequest) >>= store
-
-      Cache.get cache key >>= case _ of
-        Nothing -> fetch
-        Just (Left (APIError err)) | err.statusCode == 404 -> do
-          Log.debug "Cached entry is a 404 error, not retrying..."
-          Eff.fail $ APIError err
-
-        Just (Left otherError) -> do
-          Log.warn $ "Retrying route " <> printedRoute <> " because cache contains non-404 error:\n" <> Octokit.printGitHubError otherError
-          delete
-          request env githubRequest
-
-        Just (Right prevResponse) -> case CJ.decode codec prevResponse.response of
-          Left err -> do
-            Log.debug $ "Could not decode previous response data using the provided codec: " <> CJ.DecodeError.print err
-            Log.debug $ "This indicates an out-of-date cache entry. Clearing cache for route " <> printedRoute
-            delete
-            Log.debug "Retrying request..."
-            request env githubRequest
-
-          -- A 304 response confirms the cached value without consuming a request.
-          -- Octokit doesn't currently provide etags, so new entries expire by age.
-          Right decoded | Just etag <- prevResponse.etag -> do
-            Log.debug $ "Found valid cache entry with etags for " <> printedRoute
-            let headers = Object.insert "If-None-Match" etag githubRequest.headers
-            Log.debug $ "Verifying cached status with headers: " <> stringifyJson (CJ.Common.foreignObject CJ.string) headers
-            result <- Eff.attempt $ requestWithBackoff env (githubRequest { headers = headers })
-            case result of
-              Left (APIError err) | err.statusCode == 304 -> do
-                Log.debug "Received confirmation of cache validity response from GitHub, returning cached value..."
-                pure decoded
-              Left otherError -> do
-                case otherError of
-                  UnexpectedError err ->
-                    Log.error $ "Failed to request " <> printedRoute <> " due to an unexpected error. Writing it to cache: " <> err
-                  APIError err ->
-                    Log.error $ "Failed to request " <> printedRoute <> " due to an API error with status " <> show err.statusCode <> ". Writing it to cache: " <> err.message
-                  DecodeError err ->
-                    Log.error $ "Failed to decode response to request " <> printedRoute <> ". Writing decoding error to cache: " <> err
-                store result
-              Right _ -> store result
-
-          Right _ | DateTime.diff now prevResponse.modified >= Duration.Hours 23.0 -> do
-            Log.debug $ "Found cache entry but it was modified more than 23 hours ago, refetching " <> printedRoute
-            fetch
-
-          Right decoded -> do
-            Log.debug $ "Found valid cache entry without etags for " <> printedRoute <> ", and within 23 hour time limit, returning value..."
-            pure decoded
-
-    _ -> do
-      Log.debug $ "Not a cacheable route: " <> printedRoute <> ", requesting without the cache..."
-      requestWithBackoff env githubRequest
-
--- | Leave rate limits to Octokit. A 304 validates a cache entry immediately.
-requestWithBackoff :: forall s a. Has Log s => GitHubEnv -> Request a -> Eff s GitHubError a
-requestWithBackoff { octokit, githubApiUrl } githubRequest = do
-  let route = Octokit.printGitHubRoute githubRequest.route
-  Log.debug $ "Making request to " <> route <> " with base URL " <> githubApiUrl
+-- Only successful reads are reusable. Team membership authorizes writes and
+-- always goes directly to GitHub.
+cached :: forall s a. Has Log s => GitHubEnv -> (Request a -> Eff s GitHubError a) -> Request a -> Eff s GitHubError a
+cached { ref: CacheRef memory, cache: dir } fetch req = do
+  now <- Eff.liftEffect nowUTC
   let
-    retryable _ Retry.TimedOut = true
-    retryable _ (Retry.Rejected (APIError { statusCode })) = statusCode > 500
-    retryable _ _ = false
-    send = Iris.fromAff (Octokit.request octokit githubRequest) >>= either Eff.fail pure
-  Eff.catch (Retry.run (Duration.Milliseconds 5_000.0) retryable send) case _ of
-    Retry.TimedOut -> Eff.fail $ APIError { statusCode: 400, message: "Unable to reach GitHub servers." }
-    Retry.Rejected err -> do
-      Log.debug $ "Request failed with error: " <> Octokit.printGitHubError err
-      Eff.fail err
+    cache = Cache.layered memory (Cache.fs dir)
+    key = RequestKey req.route
+    refresh = do
+      value <- fetch req
+      Cache.put cache key { modified: now, response: CJ.encode req.codec value }
+      pure value
+  Cache.get cache key >>= case _ of
+    Just entry | DateTime.diff now entry.modified < Duration.Hours 23.0 ->
+      case CJ.decode req.codec entry.response of
+        Right value -> pure value
+        Left _ -> Cache.delete cache key *> refresh
+    _ -> refresh
+
+get :: forall s a. GitHubEnv -> Request a -> Eff s GitHubError a
+get env req = _.value <$> readPage env req 1
+
+list :: forall s a. GitHubEnv -> Request (Array a) -> Eff s GitHubError (Array a)
+list env req = do
+  result <- Retry.timeout 60_000 (go 1 [])
+  maybe (Eff.fail $ RequestTimeout $ Octokit.printGitHubRoute req.route) pure result
+  where
+  go number pages = do
+    { value, more } <- readPage env req number
+    let allPages = Array.snoc pages value
+    if more then go (number + 1) allPages else pure (Array.concat allPages)
+
+readPage :: forall s a. GitHubEnv -> Request a -> Int -> Eff s GitHubError { value :: a, more :: Boolean }
+readPage { octokit } req number = Eff.mapError describe $ Retry.run (Duration.Milliseconds 5_000.0) retryable do
+  Iris.fromAff (Octokit.requestPage octokit req number) >>= either Eff.fail pure
+  where
+  retryable _ Retry.TimedOut = true
+  retryable _ (Retry.Rejected (UnexpectedError _)) = true
+  retryable _ (Retry.Rejected (APIError { statusCode })) = statusCode >= 500
+  retryable _ _ = false
+
+  describe Retry.TimedOut = RequestTimeout (Octokit.printGitHubRoute req.route <> " page " <> show number)
+  describe (Retry.Rejected err) = err

@@ -66,10 +66,10 @@ issueActions octokit issue = do
   let
     address = Constants.registry
     write request = do
-      result <- Retry.timeout 30_000 $ Iris.fromAff (Octokit.request octokit request)
+      result <- Retry.timeout 30_000 $ Iris.fromAff (Octokit.requestPage octokit request 1)
       case result of
-        Nothing -> Eff.fail $ Octokit.UnexpectedError "GitHub issue update timed out"
-        Just value -> either Eff.fail pure value
+        Nothing -> Eff.fail $ Octokit.RequestTimeout (Octokit.printGitHubRoute request.route)
+        Just value -> either Eff.fail (pure <<< _.value) value
   { comment: \body -> write $ Octokit.createCommentRequest { address, issue, body }
   , close: write $ Octokit.closeIssueRequest { address, issue }
   }
