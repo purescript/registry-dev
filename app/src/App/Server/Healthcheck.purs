@@ -11,6 +11,7 @@ import Iris.Effect.Eff as Eff
 import Iris.Effect.Time as Time
 import JS.Fetch.Headers as Headers
 import Registry.App.Http as Http
+import Registry.App.Iris.Retry as Retry
 import Registry.App.SQLite as SQLite
 import Registry.App.Server.Env (ServerEnv)
 import Registry.App.Server.Env as Env
@@ -48,7 +49,7 @@ report url health = do
   let
     target = either (const $ url <> "/fail") (const url) health
     body = either identity (const "Database reachable; executor operational (idle or processing jobs)") health
-  Time.timeout 10_000 (Http.post target Headers.empty body) >>= case _ of
+  Retry.timeout 10_000 (Http.post target Headers.empty body) >>= case _ of
     Nothing -> Eff.fail $ Exception.error "Healthcheck request timed out"
     Just { status, body: text } -> do
       unless (status == 200) $ Eff.fail $ Exception.error "Healthchecks returned non-200"

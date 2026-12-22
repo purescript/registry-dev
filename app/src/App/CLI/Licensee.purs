@@ -7,17 +7,17 @@ import Control.Parallel as Parallel
 import Data.Array as Array
 import Data.Codec.JSON as CJ
 import Data.Codec.JSON.Record as CJ.Record
+import Effect.Aff as Aff
 import Node.ChildProcess.Types (Exit(..))
 import Node.FS.Aff as FS
-import Node.Library.Execa as Execa
 import Node.Path as Path
 import Registry.App.CLI.Process as Process
+import Registry.Foreign.FSExtra as FS.Extra
 import Registry.Foreign.Tmp as Tmp
 
 -- | Attempt to detect the license associated with a set of provided files
 detectFiles :: Array { name :: FilePath, contents :: String } -> Aff (Either String (Array String))
-detectFiles files = do
-  tmp <- Tmp.mkTmpDir
+detectFiles files = Aff.bracket (liftEffect Tmp.mkScopedDir) FS.Extra.remove \tmp -> do
   files # Parallel.parTraverse_ \{ name, contents } ->
     FS.writeTextFile UTF8 (Path.concat [ tmp, name ]) contents
   detect tmp
@@ -28,7 +28,7 @@ detect :: FilePath -> Aff (Either String (Array String))
 detect directory = do
   let cmd = "licensee"
   let args = [ "detect", "--json", directory ]
-  result <- Process.run $ Execa.execa cmd args identity
+  result <- Process.run cmd args Nothing
   pure case result.exit of
     -- Licensee will exit with `1` if it didn't parse any licenses,
     -- but we consider this valid Licensee output.

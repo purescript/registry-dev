@@ -8,7 +8,6 @@ import Registry.App.Prelude
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import Node.ChildProcess.Types (Exit(..))
-import Node.Library.Execa as Execa
 import Registry.App.CLI.Process as Process
 import Registry.App.Iris.Aff as Iris
 
@@ -36,7 +35,7 @@ create { cwd, folderName } = tar cwd
 
 tar :: forall s. FilePath -> Array String -> Eff s String Unit
 tar cwd args = do
-  result <- Iris.fromAff $ Process.run $ Execa.execa "tar" args (_ { cwd = Just cwd })
+  result <- Iris.fromAff $ Process.run "tar" args (Just cwd)
   case result.exit of
     Normally 0 -> pure unit
     _ -> Eff.fail $ "tar failed: " <> result.stderr

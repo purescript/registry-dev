@@ -51,7 +51,6 @@ import Node.ChildProcess.Types (Exit(..))
 import Node.FS.Aff as FS.Aff
 import Node.FS.Stats as FS.Stats
 import Node.FS.Sync as FS.Sync
-import Node.Library.Execa as Execa
 import Node.Path as Path
 import Parsing as Parsing
 import Parsing.Combinators as Parsing.Combinators
@@ -1335,7 +1334,7 @@ jsonToDhallManifest dhallTypes jsonStr = do
   -- Dhall requires that the path begin with './', but joining paths together with Node
   -- will remove the './' prefix. We need to manually append this to the relative path.
   let args = [ "--records-loose", "--unions-strict", Path.concat [ dhallTypes, "v1", "Manifest.dhall" ] ]
-  result <- Process.runWithInput (Just jsonStr) $ Execa.execa cmd args identity
+  result <- Process.runWithInput (Just jsonStr) cmd args Nothing
   pure case result.exit of
     Normally 0 -> Right jsonStr
     _ -> Left result.stderr

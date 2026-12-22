@@ -13,7 +13,6 @@ import Data.String as String
 import Iris.Effect (class Has)
 import Iris.Effect.Eff (Eff)
 import Node.ChildProcess.Types (Exit(..))
-import Node.Library.Execa as Execa
 import Registry.App.CLI.Process as Process
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
@@ -169,7 +168,7 @@ callCompiler compilerArgs = do
     -- Bound the compiler heap, not the registry process, with room for swap.
     args = printCommand compilerArgs.command <> [ "+RTS", "-M3G" ] <> profileArgs <> [ "-RTS" ]
 
-  result <- Process.run $ Execa.execa purs args (_ { cwd = compilerArgs.cwd })
+  result <- Process.run purs args compilerArgs.cwd
   pure case result.exit of
     Normally 0 ->
       Right result.stdout

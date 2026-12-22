@@ -39,6 +39,7 @@ import Registry.App.Effect.GitHub as GitHub
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Retry as Retry
 import Registry.App.JobClient as JobClient
 import Registry.Constants as Constants
 import Registry.Foreign.JsonRepair as JsonRepair
@@ -65,7 +66,7 @@ issueActions octokit issue = do
   let
     address = Constants.registry
     write request = do
-      result <- Time.timeout 30_000 $ Iris.fromAff (Octokit.request octokit request)
+      result <- Retry.timeout 30_000 $ Iris.fromAff (Octokit.request octokit request)
       case result of
         Nothing -> Eff.fail $ Octokit.UnexpectedError "GitHub issue update timed out"
         Just value -> either Eff.fail pure value

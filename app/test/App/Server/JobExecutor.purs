@@ -30,6 +30,13 @@ spec = do
     defect <- run $ Eff.catch (Eff.liftEffect (Exception.throw "defect")) (const (pure unit))
     defect `Assert.shouldEqual` Right (Left "defect")
 
+  Spec.it "observes defects during timeout cleanup before returning" do
+    let job = Eff.finally (Eff.liftEffect $ Exception.throw "cleanup failed") (Time.sleep 60_000)
+    result <- Iris.toAff $ Jobs.runTimedJob (Minutes 0.001) job
+    case result of
+      Right (Left { code: V1.JobFailed, message: "cleanup failed" }) -> pure unit
+      _ -> Assert.fail "Expected the cleanup failure instead of a timeout"
+
   Spec.it "waits for the interrupted job to release its work directory before returning a timeout" do
     path <- liftEffect $ Ref.new Nothing
     let

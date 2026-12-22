@@ -32,6 +32,17 @@ spec = do
     liftEffect (Ref.read events) >>= Assert.shouldEqual
       [ "started", "released", "started", "released", "started", "released", "started", "released" ]
 
+  Spec.it "does not retry after interrupted checkout cleanup fails" do
+    count <- liftEffect $ Ref.new 0
+    let
+      attempt :: Eff None String Unit
+      attempt = Eff.finally (Eff.liftEffect $ Exception.throw "dirty checkout") do
+        Eff.liftEffect $ Ref.modify_ (_ + 1) count
+        Time.sleep 60_000
+    result <- Aff.attempt $ Iris.toAff $ Retry.run (Milliseconds 25.0) (\_ _ -> true) attempt
+    lmap Exception.message result `Assert.shouldEqual` Left "dirty checkout"
+    liftEffect (Ref.read count) >>= Assert.shouldEqual 1
+
   Spec.it "retries transient errors and preserves the first permanent error" do
     count <- liftEffect $ Ref.new 0
     let

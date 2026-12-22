@@ -25,7 +25,6 @@ import Data.Profunctor as Profunctor
 import Data.String as String
 import Data.String.NonEmpty as NonEmptyString
 import Node.ChildProcess.Types (Exit(..))
-import Node.Library.Execa as Execa
 import Registry.App.CLI.Process as Process
 import Registry.App.Legacy.LenientRange as LenientRange
 import Registry.App.Legacy.LenientVersion as LenientVersion
@@ -180,7 +179,7 @@ parseDhallDependencies deps packages = do
 -- | `dhall-to-json` CLI.
 dhallToJson :: { dhall :: String, cwd :: Maybe FilePath } -> Aff (Either String JSON)
 dhallToJson { dhall, cwd } = do
-  result <- Process.runWithInput (Just dhall) $ Execa.execa "dhall-to-json" [] (_ { cwd = cwd })
+  result <- Process.runWithInput (Just dhall) "dhall-to-json" [] cwd
   pure case result.exit of
     Normally 0 -> lmap CJ.DecodeError.print $ parseJson CJ.json result.stdout
     _ -> Left result.stderr

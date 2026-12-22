@@ -11,7 +11,6 @@ import Iris.Effect (class Has)
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import Node.ChildProcess.Types (Exit(..))
-import Node.Library.Execa as Execa
 import Parsing as Parsing
 import Parsing.Combinators as Parsing.Combinators
 import Parsing.String as Parsing.String
@@ -94,7 +93,7 @@ mkAuthOrigin address committer = AuthOrigin $ Array.fold
 -- | Run the `git` tool via the command line.
 gitCLI :: Array String -> Maybe FilePath -> Aff (Either String String)
 gitCLI args cwd = do
-  result <- Process.run $ Execa.execa "git" args (_ { cwd = cwd })
+  result <- Process.run "git" args cwd
   pure case result.exit of
     Normally 0 -> Right (String.trim result.stdout)
     _ -> Left (result.stdout <> result.stderr)

@@ -30,6 +30,7 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Iris.Retry as Retry
 import Registry.App.Server.Env (ServerEnv, ServerServices)
 import Registry.App.Server.Env as Env
 import Registry.App.Server.MatrixBuilder (MatrixSolverResult)
@@ -126,7 +127,7 @@ processJobs env = do
 runTimedJob :: forall s e a. Duration.Minutes -> Eff s String a -> Eff s e (Either V1.JobError a)
 runTimedJob limit@(Duration.Minutes minutes) action = do
   let Duration.Milliseconds ms = Duration.fromDuration limit
-  observe (Time.timeout (Int.floor ms) action) <#> case _ of
+  observe (Retry.timeout (Int.floor ms) action) <#> case _ of
     Left message -> Left { code: V1.JobFailed, message }
     Right Nothing -> Left { code: V1.JobTimedOut, message: "Job timed out after " <> show (Int.floor minutes) <> " minutes." }
     Right (Just value) -> Right value

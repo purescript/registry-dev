@@ -8,7 +8,6 @@ import Data.String as String
 import Iris.Effect.Eff (Eff)
 import Iris.Effect.Eff as Eff
 import Node.ChildProcess.Types (Exit(..))
-import Node.Library.Execa as Execa
 import Registry.App.CLI.Process as Process
 import Registry.App.Iris.Aff as Iris
 import Registry.Version as Version
@@ -16,7 +15,7 @@ import Registry.Version as Version
 -- | Returns a sorted array of PureScript compilers supported by the Registry
 pursVersions :: forall s. Eff s String (NonEmptyArray Version)
 pursVersions = do
-  result <- Iris.fromAff $ Process.run $ Execa.execa "purs-versions" [] identity
+  result <- Iris.fromAff $ Process.run "purs-versions" [] Nothing
   case result.exit of
     Normally 0 -> pure unit
     _ -> Eff.fail $ result.stdout <> result.stderr
