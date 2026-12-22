@@ -20,14 +20,13 @@ import Registry.API.V1 (Route(..), SortOrder(..))
 import Registry.API.V1 as V1
 import Registry.App.API as API
 import Registry.App.Auth as Auth
-import Registry.App.Effect.Db (Db(..))
+import Registry.App.Effect.Db (Db)
 import Registry.App.Effect.Db as Db
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Iris.Aff as Iris
 import Registry.App.SQLite (InsertPublishJobResult(..))
-import Registry.App.SQLite as SQLite
 import Registry.App.Server.Env (ServerEnv)
 import Registry.App.Server.Env as Server
 import Registry.Operation (PackageSetOperation(..))
@@ -55,7 +54,7 @@ runRouter env = do
   runServer :: Request Route -> Aff Response
   runServer request = do
     logger <- liftEffect $ Server.logger env Nothing
-    result <- Iris.toAff $ Eff.provide (Db env.db & logger) (router (API.getPacchettiBotti env.vars.publicKey) request)
+    result <- Iris.toAff $ Eff.provide (Db.live env.db & logger) (router (API.getPacchettiBotti env.vars.publicKey) request)
     case result of
       Left error -> do
         Console.log $ "Bad request: " <> error
@@ -97,7 +96,7 @@ router pacchettiBotti { route, method, body } = case route, method of
     publish <- decode Operation.publishCodec
     Log.info $ "Received Publish request: " <> printJson Operation.publishCodec publish
 
-    Db.execute (SQLite.insertPublishJob _ { payload: publish }) >>= case _ of
+    Db.insertPublishJob { payload: publish } >>= case _ of
       PublishJobCreated jobId ->
         jsonCreated V1.publishJobResponseCodec { jobId, disposition: Just V1.Created }
       PublishJobDuplicateActive jobId -> do
@@ -113,12 +112,12 @@ router pacchettiBotti { route, method, body } = case route, method of
       Operation.Unpublish payload -> do
         Log.info $ "Received Unpublish request: " <> printJson Operation.unpublishCodec payload
 
-        Db.query (SQLite.selectUnpublishJob _ payload.name payload.version) >>= case _ of
+        Db.selectUnpublishJob payload.name payload.version >>= case _ of
           Just job -> do
             Log.warn $ "Duplicate unpublish job insertion, returning existing one: " <> unwrap job.jobId
             jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
           Nothing -> do
-            jobId <- Db.execute \db -> SQLite.insertUnpublishJob db
+            jobId <- Db.insertUnpublishJob
               { payload: payload
               , rawPayload: auth.rawPayload
               , signature: auth.signature
@@ -133,12 +132,12 @@ router pacchettiBotti { route, method, body } = case route, method of
       Operation.Transfer payload -> do
         Log.info $ "Received Transfer request: " <> printJson Operation.transferCodec payload
 
-        Db.query (SQLite.selectTransferJob _ payload.name) >>= case _ of
+        Db.selectTransferJob payload.name >>= case _ of
           Just job -> do
             Log.warn $ "Duplicate transfer job insertion, returning existing one: " <> unwrap job.jobId
             jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
           Nothing -> do
-            jobId <- Db.execute \db -> SQLite.insertTransferJob db
+            jobId <- Db.insertTransferJob
               { payload: payload
               , rawPayload: auth.rawPayload
               , signature: auth.signature
@@ -195,12 +194,12 @@ router pacchettiBotti { route, method, body } = case route, method of
           Log.info "Package set authentication successful."
 
         -- Check for duplicate pending job with the same payload
-        Db.query (SQLite.selectPackageSetJobByPayload _ request.payload) >>= case _ of
+        Db.selectPackageSetJobByPayload request.payload >>= case _ of
           Just job -> do
             Log.warn $ "Duplicate package set job insertion, returning existing one: " <> unwrap job.jobId
             jsonOk V1.jobCreatedResponseCodec { jobId: job.jobId }
           Nothing -> do
-            jobId <- Db.execute \db -> SQLite.insertPackageSetJob db
+            jobId <- Db.insertPackageSetJob
               { payload: request.payload
               , rawPayload: request.rawPayload
               , signature: request.signature

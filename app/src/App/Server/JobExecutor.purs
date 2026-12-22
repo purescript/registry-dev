@@ -30,7 +30,6 @@ import Registry.App.Effect.Log (Log)
 import Registry.App.Effect.Log as Log
 import Registry.App.Effect.Registry (RegistryRead)
 import Registry.App.Effect.Registry as Registry
-import Registry.App.SQLite as SQLite
 import Registry.App.Server.Env (ServerEnv, ServerServices)
 import Registry.App.Server.Env as Env
 import Registry.App.Server.MatrixBuilder (MatrixSolverResult)
@@ -86,7 +85,7 @@ processJobs env = do
 
   -- Reset incomplete jobs. The DB tracks how many times each job has been reset.
   -- Returns job IDs that have been reset 3+ times (livelocked).
-  livelockedJobIds <- Db.execute SQLite.resetIncompleteJobs
+  livelockedJobIds <- Db.resetIncompleteJobs
   unless (Array.null livelockedJobIds) do
     -- FIXME: Add proper alerting to trustees (webhook, email, etc.)
     for_ livelockedJobIds \jobId ->
@@ -112,21 +111,16 @@ processJobs env = do
         let
           jobId = (V1.jobInfo job).jobId
 
-        Db.execute \db -> SQLite.startJob db { jobId, startedAt: now }
+        Db.startJob { jobId, startedAt: now }
 
         result <- runTimedJob (jobTimeout job) $ Assembly.run (Env.services env (Just jobId)) $
           executeJob env.vars.resourceEnv.dhallTypes (API.getPacchettiBotti env.vars.publicKey) job
 
         finishedAt <- Eff.liftEffect nowUTC
+        Db.finishJob jobId finishedAt result
         case result of
-          Left error -> do
-            Db.execute \db -> do
-              SQLite.insertLogLine db { level: V1.Error, message: error.message, jobId, timestamp: finishedAt }
-              SQLite.finishJob db { jobId, finishedAt, success: false, disposition: Nothing, error: Just error }
-            Log.error $ "Job " <> unwrap jobId <> " failed:\n" <> error.message
-          Right disposition -> do
-            Db.execute \db -> SQLite.finishJob db { jobId, finishedAt, success: true, disposition, error: Nothing }
-            Log.info $ "Job " <> unwrap jobId <> " succeeded."
+          Left error -> Log.error $ "Job " <> unwrap jobId <> " failed:\n" <> error.message
+          Right _ -> Log.info $ "Job " <> unwrap jobId <> " succeeded."
         loop
 
 runTimedJob :: forall s e a. Duration.Minutes -> Eff s String a -> Eff s e (Either V1.JobError a)
@@ -142,11 +136,11 @@ runTimedJob limit@(Duration.Minutes minutes) action = do
 -- sure that's what we need
 findNextAvailableJob :: forall s. Has Db s => Eff s String (Maybe Job)
 findNextAvailableJob = runMaybeT
-  $ (PublishJob <<< Record.merge { logs: [], jobType: Proxy :: _ "publish" } <$> MaybeT (Db.query SQLite.selectNextPublishJob))
-  <|> (UnpublishJob <<< Record.merge { logs: [], jobType: Proxy :: _ "unpublish" } <$> MaybeT (Db.query SQLite.selectNextUnpublishJob))
-  <|> (TransferJob <<< Record.merge { logs: [], jobType: Proxy :: _ "transfer" } <$> MaybeT (Db.query SQLite.selectNextTransferJob))
-  <|> (MatrixJob <<< Record.merge { logs: [], jobType: Proxy :: _ "matrix" } <$> MaybeT (Db.query SQLite.selectNextMatrixJob))
-  <|> (PackageSetJob <<< Record.merge { logs: [], jobType: Proxy :: _ "packageset" } <$> MaybeT (Db.query SQLite.selectNextPackageSetJob))
+  $ (PublishJob <<< Record.merge { logs: [], jobType: Proxy :: _ "publish" } <$> MaybeT Db.selectNextPublishJob)
+  <|> (UnpublishJob <<< Record.merge { logs: [], jobType: Proxy :: _ "unpublish" } <$> MaybeT Db.selectNextUnpublishJob)
+  <|> (TransferJob <<< Record.merge { logs: [], jobType: Proxy :: _ "transfer" } <$> MaybeT Db.selectNextTransferJob)
+  <|> (MatrixJob <<< Record.merge { logs: [], jobType: Proxy :: _ "matrix" } <$> MaybeT Db.selectNextMatrixJob)
+  <|> (PackageSetJob <<< Record.merge { logs: [], jobType: Proxy :: _ "packageset" } <$> MaybeT Db.selectNextPackageSetJob)
 
 jobTimeout :: Job -> Duration.Minutes
 jobTimeout = case _ of
@@ -186,7 +180,7 @@ executeJob dhallTypes owner = case _ of
 enqueueMatrixJob :: forall s e. Has (Db & Log) s => MatrixSolverResult -> Eff s e Unit
 enqueueMatrixJob { compiler, resolutions, name, version } = do
   Log.info $ "Enqueuing matrix job: compiler " <> Version.print compiler <> ", package " <> formatPackageVersion name version
-  void $ Db.execute \db -> SQLite.insertMatrixJob db
+  void $ Db.insertMatrixJob
     { payload: resolutions, compilerVersion: compiler, packageName: name, packageVersion: version }
 
 upgradeRegistryToNewCompiler :: forall s. Has (Db & Log & RegistryRead) s => Version -> Eff s String Unit
@@ -207,7 +201,7 @@ upgradeRegistryToNewCompiler newCompilerVersion = do
         , "@"
         , Version.print manifest.version
         ]
-      void $ Db.execute \db -> SQLite.insertMatrixJob db
+      void $ Db.insertMatrixJob
         { payload: Map.empty
         , compilerVersion: newCompilerVersion
         , packageName: manifest.name

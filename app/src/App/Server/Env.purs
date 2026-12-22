@@ -13,7 +13,8 @@ import Node.Path as Path
 import Registry.API.V1 (JobId)
 import Registry.App.API (BuildCache(..), PublishServices)
 import Registry.App.CLI.Git as Git
-import Registry.App.Effect.Db (Db(..))
+import Registry.App.Effect.Db (Db)
+import Registry.App.Effect.Db as Db
 import Registry.App.Effect.Env (ResourceEnv)
 import Registry.App.Effect.Env as Env
 import Registry.App.Effect.GitHub (GitHub)
@@ -130,7 +131,7 @@ services env jobId = do
     s3 = { key: env.vars.spacesKey, secret: env.vars.spacesSecret }
   Assembly.do
     Assembly.service (Eff.liftEffect (logger env jobId))
-    Assembly.provide (Db env.db)
+    Assembly.provide (Db.live env.db)
     Assembly.provide (BuildCache cache)
     Assembly.service (GitHub.live { octokit: env.octokit, cache, ref: env.githubCacheRef, githubApiUrl })
     Assembly.service (Registry.liveRead registryEnv)
