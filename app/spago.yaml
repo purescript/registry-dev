@@ -34,6 +34,7 @@ package:
     - httpurple
     - identity
     - integers
+    - iris-effect
     - js-fetch
     - js-promise-aff
     - js-uri
@@ -73,6 +74,7 @@ package:
   test:
     main: Test.Registry.Main
     dependencies:
+      - avar
       - registry-test-utils
       - spec
       - spec-node

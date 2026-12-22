@@ -14,6 +14,7 @@ package:
     - fetch
     - foldable-traversable
     - formatters
+    - iris-effect
     - json
     - minibench
     - node-fs
@@ -27,3 +28,10 @@ package:
     - registry-test-utils
     - run
     - strings
+  test:
+    main: Test.Registry.Scripts
+    dependencies:
+      - dodo-printer
+      - refs
+      - spec
+      - spec-node

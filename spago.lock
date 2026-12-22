@@ -33,6 +33,7 @@
             "httpurple",
             "identity",
             "integers",
+            "iris-effect",
             "js-fetch",
             "js-promise-aff",
             "js-uri",
@@ -73,6 +74,7 @@
         },
         "test": {
           "dependencies": [
+            "avar",
             "registry-test-utils",
             "spec",
             "spec-node"
@@ -278,6 +280,7 @@
             "fetch",
             "foldable-traversable",
             "formatters",
+            "iris-effect",
             "json",
             "minibench",
             "node-fs",
@@ -294,7 +297,12 @@
           ]
         },
         "test": {
-          "dependencies": []
+          "dependencies": [
+            "dodo-printer",
+            "refs",
+            "spec",
+            "spec-node"
+          ]
         }
       },
       "registry-test-utils": {
@@ -1005,6 +1013,11 @@
       }
     },
     "extra_packages": {
+      "iris-effect": {
+        "git": "https://github.com/purefunctor/purescript-iris.git",
+        "ref": "b4f3e201bc508368e68a85a84f26312e38def4e4",
+        "subdir": "library/iris-effect"
+      },
       "literals": "1.0.3"
     }
   },
@@ -1890,6 +1903,26 @@
       "dependencies": [
         "control",
         "prelude"
+      ]
+    },
+    "iris-effect": {
+      "type": "git",
+      "url": "https://github.com/purefunctor/purescript-iris.git",
+      "rev": "b4f3e201bc508368e68a85a84f26312e38def4e4",
+      "subdir": "library/iris-effect",
+      "dependencies": [
+        "control",
+        "effect",
+        "either",
+        "exceptions",
+        "lists",
+        "maybe",
+        "newtype",
+        "ordered-collections",
+        "parallel",
+        "prelude",
+        "refs",
+        "unsafe-coerce"
       ]
     },
     "js-date": {

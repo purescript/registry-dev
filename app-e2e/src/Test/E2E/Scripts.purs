@@ -230,12 +230,7 @@ runPackageTransferrerScript = do
 runPackageSetUpdaterScript :: E2E Unit
 runPackageSetUpdaterScript = do
   { resourceEnv, registryEnv } <- setupRegistryScript
-  result <- liftAff
-    $ PackageSetUpdater.runPackageSetUpdater PackageSetUpdater.Submit resourceEnv.registryApiUrl
-    # Except.runExcept
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # Log.interpret (Log.handleTerminal Quiet)
-    # Run.runBaseAff'
+  result <- liftAff $ PackageSetUpdater.runPackageSetUpdater Quiet registryEnv PackageSetUpdater.Submit resourceEnv.registryApiUrl
   case result of
     Left err -> liftAff $ Aff.throwError $ Aff.error $ "PackageSetUpdater failed: " <> err
     Right _ -> pure unit

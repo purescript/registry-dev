@@ -2,8 +2,8 @@
 -- | submits package set update jobs to add them to the package set.
 -- |
 -- | Run via Nix:
--- |   nix run .#package-set-updater -- --dry-run   # Log what would be submitted
--- |   nix run .#package-set-updater -- --submit    # Actually submit to the API
+-- |   nix run .#package-set-updater -- dry-run   # Log what would be submitted
+-- |   nix run .#package-set-updater -- submit    # Actually submit to the API
 -- |
 -- | Required environment variables:
 -- |   REGISTRY_API_URL - Registry API URL (default: https://registry.purescript.org)
@@ -16,6 +16,7 @@ import ArgParse.Basic as Arg
 import Codec.JSON.DecodeError as CJ.DecodeError
 import Data.Array as Array
 import Data.Codec.JSON as CJ
+import Data.DateTime (DateTime)
 import Data.DateTime as DateTime
 import Data.Map as Map
 import Data.Time.Duration (Hours(..))
@@ -23,26 +24,28 @@ import Effect.Aff as Aff
 import Effect.Class.Console as Console
 import Fetch (Method(..))
 import Fetch as Fetch
+import Iris.Effect (class Has, type (&))
+import Iris.Effect.Assembly as Assembly
+import Iris.Effect.Eff (Eff)
+import Iris.Effect.Eff as Eff
 import JSON as JSON
 import Node.Process as Process
 import Registry.API.V1 as V1
 import Registry.App.CLI.Git as Git
 import Registry.App.Effect.Cache as Cache
 import Registry.App.Effect.Env as Env
-import Registry.App.Effect.Log (LOG)
-import Registry.App.Effect.Log as Log
 import Registry.App.Effect.PackageSets as PackageSets
-import Registry.App.Effect.Registry (REGISTRY_READ)
 import Registry.App.Effect.Registry as Registry
+import Registry.App.Iris.Aff as Iris
+import Registry.App.Iris.Log (Log)
+import Registry.App.Iris.Log as Log
+import Registry.App.Iris.Registry (RegistryRead)
+import Registry.App.Iris.Registry as RegistryRead
 import Registry.Operation (PackageSetOperation(..))
 import Registry.Operation as Operation
 import Registry.PackageName as PackageName
 import Registry.PackageSet (PackageSet(..))
 import Registry.Version as Version
-import Run (AFF, EFFECT, Run)
-import Run as Run
-import Run.Except (EXCEPT)
-import Run.Except as Except
 
 data Mode = DryRun | Submit
 
@@ -86,25 +89,26 @@ main = launchAff_ do
       , cacheRef: registryCacheRef
       }
 
-  runPackageSetUpdater mode resourceEnv.registryApiUrl
-    # Except.runExcept
-    # Registry.interpretRead (Registry.handleRead registryEnv)
-    # Log.interpret (Log.handleTerminal Normal)
-    # Run.runBaseAff'
-    >>= case _ of
-      Left err -> do
-        Console.error $ "Error: " <> err
-        liftEffect $ Process.exit' 1
-      Right _ -> pure unit
+  runPackageSetUpdater Normal registryEnv mode resourceEnv.registryApiUrl >>= case _ of
+    Left err -> do
+      Console.error $ "Error: " <> err
+      liftEffect $ Process.exit' 1
+    Right _ -> pure unit
 
-type PackageSetUpdaterEffects = (REGISTRY_READ + LOG + EXCEPT String + AFF + EFFECT + ())
+runPackageSetUpdater :: LogVerbosity -> Registry.RegistryEnv -> Mode -> URL -> Aff (Either String Unit)
+runPackageSetUpdater verbosity env mode url = do
+  let
+    services = Assembly.closed Assembly.do
+      Assembly.provide (Log.terminal verbosity)
+      Assembly.service (RegistryRead.live env)
+  Iris.toAff $ Assembly.run services (update nowUTC mode url)
 
-runPackageSetUpdater :: Mode -> URL -> Run PackageSetUpdaterEffects Unit
-runPackageSetUpdater mode registryApiUrl = do
+update :: forall s. Has (RegistryRead & Log) s => Effect DateTime -> Mode -> URL -> Eff s String Unit
+update clock mode registryApiUrl = do
   Log.info "Package Set Updater: checking for recent uploads..."
 
   -- Get the current package set
-  latestPackageSet <- Registry.readLatestPackageSet >>= case _ of
+  latestPackageSet <- RegistryRead.readLatestPackageSet >>= case _ of
     Nothing -> do
       Log.warn "No package set found, skipping package set updates"
       pure Nothing
@@ -114,7 +118,7 @@ runPackageSetUpdater mode registryApiUrl = do
     let currentPackages = (un PackageSet packageSet).packages
 
     -- Find packages uploaded in the last 24 hours
-    recentUploads <- findRecentUploads (Hours 24.0)
+    recentUploads <- findRecentUploads clock (Hours 24.0)
     let
       -- Filter out packages already in the set at the same or newer version
       newOrUpdated = recentUploads # Map.filterWithKey \name version ->
@@ -128,7 +132,7 @@ runPackageSetUpdater mode registryApiUrl = do
       Log.info $ "Found " <> show (Map.size newOrUpdated) <> " candidates to validate"
 
       -- Pre-validate candidates to filter out packages with missing dependencies
-      manifestIndex <- Registry.readAllManifests
+      manifestIndex <- RegistryRead.readAllManifests
       let candidates = PackageSets.validatePackageSetCandidates manifestIndex packageSet (map Just newOrUpdated)
 
       unless (Map.isEmpty candidates.rejected) do
@@ -168,7 +172,7 @@ runPackageSetUpdater mode registryApiUrl = do
                 }
 
             Log.info $ "Submitting package set update..."
-            result <- Run.liftAff $ submitPackageSetJob (registryApiUrl <> "/v1/package-sets") request
+            result <- Iris.fromAff $ submitPackageSetJob (registryApiUrl <> "/v1/package-sets") request
             case result of
               Left err -> do
                 Log.error $ "Failed to submit package set job: " <> err
@@ -176,10 +180,10 @@ runPackageSetUpdater mode registryApiUrl = do
                 Log.info $ "Submitted package set job " <> unwrap jobId
 
 -- | Find the latest version of each package uploaded within the time limit
-findRecentUploads :: Hours -> Run PackageSetUpdaterEffects (Map PackageName Version)
-findRecentUploads limit = do
-  allMetadata <- Registry.readAllMetadata
-  now <- nowUTC
+findRecentUploads :: forall s. Has RegistryRead s => Effect DateTime -> Hours -> Eff s String (Map PackageName Version)
+findRecentUploads clock limit = do
+  allMetadata <- RegistryRead.readAllMetadata
+  now <- Eff.liftEffect clock
 
   let
     getLatestRecentVersion :: Metadata -> Maybe Version

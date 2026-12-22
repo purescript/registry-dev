@@ -12,6 +12,7 @@ import Test.Registry.App.CLI.Tar as Test.CLI.Tar
 import Test.Registry.App.Effect.PackageSets as Test.Effect.PackageSets
 import Test.Registry.App.Effect.Registry as Test.Effect.Registry
 import Test.Registry.App.GitHubIssue as Test.GitHubIssue
+import Test.Registry.App.Iris.Aff as Test.Iris.Aff
 import Test.Registry.App.Legacy.LenientRange as Test.Legacy.LenientRange
 import Test.Registry.App.Legacy.LenientVersion as Test.Legacy.LenientVersion
 import Test.Registry.App.Legacy.Manifest as Test.Legacy.Manifest
@@ -44,6 +45,8 @@ main = runSpecAndExitProcess' config [ consoleReporter ] do
 
   Spec.describe "Registry.App.GitHubIssue" do
     Test.GitHubIssue.spec
+
+  Spec.describe "Registry.App.Iris.Aff" Test.Iris.Aff.spec
 
   Spec.describe "Registry.App.Legacy" do
     Spec.describe "Lenient Version" Test.Legacy.LenientVersion.spec

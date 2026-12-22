@@ -154,6 +154,7 @@
                 cp -r ${pkgs.registry-spago-lock} src && chmod -R +w src && cd src
                 ln -s ${pkgs.registry-package-lock}/node_modules .
                 node -e "import('./output/Test.Registry.Main/index.js').then(m => m.main())"
+                node -e "import('./output/Test.Registry.Scripts/index.js').then(m => m.main())"
                 echo "Tests passed!" > $out
               '';
 

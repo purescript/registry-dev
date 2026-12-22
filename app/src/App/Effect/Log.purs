@@ -76,22 +76,22 @@ interpret handler = Run.interpret (Run.on _log handler Run.send)
 
 -- | Write logs to the terminal only.
 handleTerminal :: forall a r. LogVerbosity -> Log a -> Run (EFFECT + r) a
-handleTerminal verbosity = case _ of
-  Log level message next -> do
-    let
-      printed = Dodo.print Ansi.ansiGraphics Dodo.twoSpaces $ case level of
-        Debug -> Ansi.foreground Ansi.Blue message
-        Info -> message
-        Warn -> Ansi.foreground Ansi.Yellow (Dodo.text "[WARNING] ") <> message
-        Notice -> Ansi.foreground Ansi.BrightBlue (Dodo.text "[NOTICE] ") <> message
-        Error -> Ansi.foreground Ansi.Red (Dodo.text "[ERROR] ") <> message
+handleTerminal verbosity (Log level message next) = Run.liftEffect (writeTerminal verbosity level message) $> next
 
-    Run.liftEffect case verbosity of
-      Quiet -> pure unit
-      Normal -> when (level /= Debug) (Console.log printed)
-      Verbose -> Console.log printed
+writeTerminal :: LogVerbosity -> LogLevel -> Doc GraphicsParam -> Effect Unit
+writeTerminal verbosity level message = do
+  let
+    printed = Dodo.print Ansi.ansiGraphics Dodo.twoSpaces $ case level of
+      Debug -> Ansi.foreground Ansi.Blue message
+      Info -> message
+      Warn -> Ansi.foreground Ansi.Yellow (Dodo.text "[WARNING] ") <> message
+      Notice -> Ansi.foreground Ansi.BrightBlue (Dodo.text "[NOTICE] ") <> message
+      Error -> Ansi.foreground Ansi.Red (Dodo.text "[ERROR] ") <> message
 
-    pure next
+  case verbosity of
+    Quiet -> pure unit
+    Normal -> when (level /= Debug) (Console.log printed)
+    Verbose -> Console.log printed
 
 -- | Write logs to the specified logfile.
 handleFs :: forall a r. LogVerbosity -> FilePath -> Log a -> Run (AFF + EFFECT + r) a

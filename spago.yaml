@@ -2,4 +2,8 @@ workspace:
   packageSet:
     registry: 87.0.0
   extraPackages:
+    iris-effect:
+      git: https://github.com/purefunctor/purescript-iris.git
+      ref: b4f3e201bc508368e68a85a84f26312e38def4e4
+      subdir: library/iris-effect
     literals: 1.0.3
