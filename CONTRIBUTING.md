@@ -203,6 +203,26 @@ Optional `--snapshot PATH` adds registry cases; its JSON contains `manifests` (m
 Reports contain mean, standard deviation, minimum, and maximum in nanoseconds; input preparation and validation are untimed.
 Compare repeated before/after runs on the same machine and snapshot, without concurrent builds; these measure dependency solving, not compilation or scheduling.
 
+#### Compare Iris JavaScript and native code generation
+
+On Linux, run the same `Registry.Solver.solve` workloads on Node and in a native executable.
+This command selects the experimental Iris compiler for both builds without changing `flake.lock`:
+
+```sh
+nix develop --override-input iris github:purefunctor/purescript-iris/2435981d05483eecd86135db4d4f4376f0fdc5f6 \
+  --command nix shell --inputs-from . nixpkgs#clang nixpkgs#lld \
+  -c node scripts/bench-backends.mjs "$HOME/.cache/spago-nodejs/registry-index"
+```
+
+Omit the index path to run only the six synthetic cases. With an index, the driver also solves the
+dependencies of the latest `aff`, `halogen`, `spec` and `tidy` releases. It reads the index once and
+passes the same names, versions and ranges to both executables. Each checks its plans against the
+dependency ranges. The driver compares the full plans and error messages across all runs.
+
+Times are medians of 120 solves per target (three processes, each with ten warmups and 40 timed
+solves). The timer excludes input parsing, validation and process startup. This measures the solver
+alone. The HTTP server still requires Node, including the JavaScript runtime for `iris-effect`.
+
 ### Testing Guidelines
 
 The PureScript code in the registry is well-tested, ranging from tests for individual functions to full end-to-end tests for the registry server running in a NixOS machine configured the same way as the deployed machine. The smaller and more pure the test, the easier it is to write and maintain; most code is tested via unit tests written with `spec`, and only the core pipelines are run in the integration test.
